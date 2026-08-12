@@ -50,9 +50,9 @@ Complete command reference for `zotero-cli`. For installation and quick start, s
 | `item metrics <ref> [--pmid]` | NIH iCite citation metrics | iCite API |
 | `item update <key> --field k=v` | Update metadata fields | JS Bridge |
 | `item tag <key> --add/--remove` | Add or remove tags | JS Bridge |
-| `item delete <key> --confirm` | Delete item permanently | JS Bridge |
-| `item add-to-collection <ref> <col>` | Add item to collection | SQLite (experimental) |
-| `item move-to-collection <ref> <col>` | Move item between collections | SQLite (experimental) |
+| `item delete <key> --confirm` | Move item to Zotero Trash (restorable) | JS Bridge |
+| `item add-to-collection <ref> <col>` | Add item to collection | JS Bridge |
+| `item move-to-collection <ref> <col>` | Move item between collections | JS Bridge |
 
 ### Optional (requires extra services)
 
@@ -72,13 +72,13 @@ Complete command reference for `zotero-cli`. For installation and quick start, s
 | `collection tree` | Display collection hierarchy | SQLite |
 | `collection get <ref>` | Collection details | SQLite |
 | `collection items <ref>` | List items in collection (includes `DOI`, `hasPdf`, `date`) | SQLite |
-| `collection create <name>` | Create new collection | SQLite (experimental) |
+| `collection create <name>` | Create new collection | JS Bridge |
 | `collection stats <key>` | Statistics (item count, PDF coverage, year/journal distribution) | JS Bridge |
 | `collection find-pdfs <key> [--timeout-per-item N] [--limit N]` | Zotero Find Available PDF only (per item) | JS Bridge |
 | `collection fetch-pdfs <key> [--sources ...] [--limit N] [--jsonl-progress] [--resume]` | Zotero + OA cascade; optional resume state | JS Bridge + HTTP |
 | `collection remove-item <col_key> <item_key>` | Remove item from collection (keeps item) | JS Bridge |
 | `collection rename <key> --name/--parent` | Rename or move collection | JS Bridge |
-| `collection delete <key> --confirm` | Delete collection | JS Bridge |
+| `collection delete <key> --confirm` | Delete collection while retaining all items | JS Bridge |
 | `collection use-selected` | Use currently selected collection in Zotero GUI | Connector |
 
 ## add -- Unified Ingest (preferred for agents)
@@ -118,7 +118,6 @@ Complete command reference for `zotero-cli`. For installation and quick start, s
 | `export bib --items KEY1,KEY2 --output refs.bib` | Export selected Zotero items to a standalone BibTeX/BibLaTeX file |
 | `export bib --collection COLLKEY --output refs.bib` | Export top-level items in a collection to a standalone BibTeX/BibLaTeX file |
 | `sync` | Trigger Zotero sync |
-| `js <code> [--wait N]` | Execute arbitrary Zotero JavaScript |
 | `tag list` | List all tags |
 | `tag items <tag>` | Items with a specific tag |
 | `note get <ref>` | Read a note |
@@ -140,6 +139,10 @@ Complete command reference for `zotero-cli`. For installation and quick start, s
 | `ZOTERO_EMBED_MODEL` | `nomic-embed-text` | Embedding model name |
 | `ZOTERO_EMBED_KEY` | *(empty)* | API key for embedding service |
 | `ZOTERO_VECTOR_DB` | `~/Zotero/cli-anything-vectors.sqlite` | Path to vector database for semantic search |
+
+The safe build does not expose arbitrary JavaScript and refuses the legacy
+`--experimental` direct-SQLite write path. Bridge requests carry a per-profile
+token generated when the plugin XPI is built.
 
 ## Backend Architecture
 

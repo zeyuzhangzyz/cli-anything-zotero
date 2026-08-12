@@ -71,6 +71,7 @@ class CliEntrypointTests(unittest.TestCase):
         self.assertIn("collection", result.stdout)
         self.assertIn("docx", result.stdout)
         self.assertIn("item", result.stdout)
+        self.assertNotIn("\n  js ", result.stdout)
         self.assertIn("import", result.stdout)
         self.assertIn("note", result.stdout)
         self.assertIn("session", result.stdout)
@@ -737,14 +738,14 @@ class CliEntrypointTests(unittest.TestCase):
         self.assertIn('"skipped_count": 1', result.stdout)
         self.assertEqual(len(attachment_calls), 1)
 
-    def test_experimental_collection_write_commands(self):
+    def test_direct_sqlite_write_commands_are_disabled(self):
         create = self.run_cli(["--json", "collection", "create", "Created By CLI", "--experimental"])
-        self.assertEqual(create.returncode, 0, msg=create.stderr)
-        self.assertIn('"action": "collection_create"', create.stdout)
+        self.assertNotEqual(create.returncode, 0)
+        self.assertIn("Direct zotero.sqlite writes are disabled", create.stdout + create.stderr)
 
         add = self.run_cli(["--json", "item", "add-to-collection", "REG12345", "COLLBBBB", "--experimental"])
-        self.assertEqual(add.returncode, 0, msg=add.stderr)
-        self.assertIn('"action": "item_add_to_collection"', add.stdout)
+        self.assertNotEqual(add.returncode, 0)
+        self.assertIn("Direct zotero.sqlite writes are disabled", add.stdout + add.stderr)
 
         move = self.run_cli(
             [
@@ -758,5 +759,22 @@ class CliEntrypointTests(unittest.TestCase):
                 "--experimental",
             ]
         )
-        self.assertEqual(move.returncode, 0, msg=move.stderr)
-        self.assertIn('"action": "item_move_to_collection"', move.stdout)
+        self.assertNotEqual(move.returncode, 0)
+        self.assertIn("Direct zotero.sqlite writes are disabled", move.stdout + move.stderr)
+
+    def test_collection_membership_writes_use_bridge_with_resolved_keys(self):
+        with fake_zotero_http_server() as server:
+            add = self.run_cli(
+                ["--json", "item", "add-to-collection", "1", "2"],
+                extra_env={"ZOTERO_HTTP_PORT": str(server["port"])},
+            )
+            move = self.run_cli(
+                ["--json", "item", "move-to-collection", "4", "1", "--from", "2"],
+                extra_env={"ZOTERO_HTTP_PORT": str(server["port"])},
+            )
+
+        self.assertEqual(add.returncode, 0, msg=add.stdout + add.stderr)
+        self.assertEqual(move.returncode, 0, msg=move.stdout + move.stderr)
+        bridge_bodies = [call["body"] for call in server["calls"] if call["path"] == "/cli-bridge/eval"]
+        self.assertTrue(any("REG12345" in body and "COLLBBBB" in body for body in bridge_bodies))
+        self.assertTrue(any("REG67890" in body and "COLLAAAA" in body and "COLLBBBB" in body for body in bridge_bodies))

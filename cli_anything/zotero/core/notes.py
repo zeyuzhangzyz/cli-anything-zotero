@@ -9,6 +9,7 @@ from typing import Any
 from cli_anything.zotero.core.catalog import get_item
 from cli_anything.zotero.core.discovery import RuntimeContext
 from cli_anything.zotero.core import jsbridge
+from cli_anything.zotero.utils import zotero_paths
 from cli_anything.zotero.utils import zotero_http, zotero_sqlite
 
 
@@ -152,7 +153,10 @@ def add_note(
         f"await note.saveTx(); "
         f"return {{key: note.key, itemID: note.id, title: parent.getField('title').substring(0,60)}};"
     )
-    bridge = jsbridge.JSBridgeClient(port=runtime.environment.port)
+    bridge = jsbridge.JSBridgeClient(
+        port=runtime.environment.port,
+        token=zotero_paths.load_bridge_token(runtime.environment.profile_dir),
+    )
     result = bridge.execute_js(js, wait_seconds=5)
 
     if not result.get("ok"):

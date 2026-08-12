@@ -8,6 +8,7 @@
  */
 
 var cliBridgeEndpoint;
+var CLI_BRIDGE_TOKEN = "__CLI_ANYTHING_ZOTERO_BRIDGE_TOKEN__";
 
 function _serializeError(e) {
   var message = null;
@@ -45,6 +46,16 @@ function startup({ id, version, rootURI }) {
     supportedDataTypes: ["text/plain"],
     permitBookmarklet: false,
     init: async function (options) {
+      // The Zotero server already rejects ordinary browser requests. Keep an
+      // explicit Origin check here as defence in depth, and require a
+      // per-install secret for all local-process callers.
+      if (options.headers && options.headers.origin) {
+        return [403, "application/json", JSON.stringify({ error: "Origin requests are not allowed" })];
+      }
+      var suppliedToken = options.headers && options.headers["x-zotero-cli-token"];
+      if (!suppliedToken || suppliedToken !== CLI_BRIDGE_TOKEN) {
+        return [401, "application/json", JSON.stringify({ error: "Invalid bridge token" })];
+      }
       try {
         var result = await eval("(async () => {" + options.data + "})()");
         // undefined is not valid JSON; normalize to null for clients

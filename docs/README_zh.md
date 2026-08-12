@@ -128,7 +128,7 @@ zotero-cli docx doctor
 
 ```bash
 zotero-cli app ping
-zotero-cli js "return Zotero.version"
+zotero-cli app plugin-status
 ```
 
 ### 常见问题
@@ -231,7 +231,6 @@ zotero-cli item search-annotations "风险"
 zotero-cli item annotations KEY
 zotero-cli item metrics KEY                   # NIH 引用指标
 zotero-cli collection stats COLLECTION_KEY
-zotero-cli js "return await Zotero.Items.getAll(1).then(i => i.length)"
 ```
 
 ---

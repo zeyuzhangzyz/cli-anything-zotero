@@ -1,5 +1,11 @@
 # cli-anything-zotero
 
+> **Safe-fork development branch:** this checkout hardens upstream v1.2.1 for
+> review-first local library maintenance. The Bridge uses a per-profile token,
+> the public arbitrary-JavaScript command is removed, direct SQLite writes are
+> disabled, item deletion moves items to Zotero Trash, and collection deletion
+> always retains its items. It has not been installed into a live Zotero profile.
+
 [![PyPI](https://img.shields.io/pypi/v/cli-anything-zotero?color=blue)](https://pypi.org/project/cli-anything-zotero/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://python.org)
 [![License](https://img.shields.io/github/license/PiaoyangGuohai1/cli-anything-zotero)](LICENSE)
@@ -35,7 +41,7 @@ This tool is designed to be **used by AI, not memorized by you**. After a simple
 
 ## What It Does
 
-Built on [CLI-Anything](https://github.com/HKUDS/CLI-Anything) by [HKUDS](https://github.com/HKUDS), this tool gives AI agents full access to your local Zotero library through a **JS Bridge** — a lightweight Zotero plugin that exposes a privileged JavaScript endpoint.
+Built on [CLI-Anything](https://github.com/HKUDS/CLI-Anything) by [HKUDS](https://github.com/HKUDS), this tool gives AI agents access to your local Zotero library through an authenticated **JS Bridge**. The current bridge still evaluates internal operation snippets, so its token is defense in depth against unauthenticated callers, not a sandbox against malicious software running as the same OS user.
 
 **Prerequisite:** the **Zotero desktop app must be running**. This is intentional — we automate the local client (Connector, Local API, CLI Bridge), not a cloud-only API substitute.
 
@@ -46,7 +52,7 @@ Built on [CLI-Anything](https://github.com/HKUDS/CLI-Anything) by [HKUDS](https:
 - **PDF management** — attach files, auto-find PDFs online, search annotations
 - **Write operations** — update metadata, manage tags, add notes, trigger sync
 - **DOCX citations** — turn `{{zotero:ITEMKEY}}` placeholders into static text or refreshable Zotero fields (see below)
-- **Advanced** — execute arbitrary Zotero JS, semantic search with local embeddings, AI analysis
+- **Advanced** — semantic search with local embeddings and AI analysis
 
 All write operations run locally through the JS Bridge — no API key or internet connection required.
 
@@ -147,7 +153,7 @@ Verify it works:
 
 ```bash
 zotero-cli app ping
-zotero-cli js "return Zotero.version"
+zotero-cli app plugin-status
 ```
 
 ### Troubleshooting
@@ -264,7 +270,6 @@ zotero-cli item search-annotations "risk"
 zotero-cli item annotations KEY
 zotero-cli item metrics KEY                   # NIH citation metrics
 zotero-cli collection stats COLLECTION_KEY
-zotero-cli js "return await Zotero.Items.getAll(1).then(i => i.length)"
 ```
 
 Full command reference: **[docs/COMMANDS.md](docs/COMMANDS.md)**

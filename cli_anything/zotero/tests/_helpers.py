@@ -564,6 +564,9 @@ def fake_zotero_http_server(
                 "path": self.path,
                 "body": decoded_body,
             }
+            bridge_token = self.headers.get("X-Zotero-CLI-Token")
+            if bridge_token:
+                call["bridge_token"] = bridge_token
             if metadata_header:
                 try:
                     call["metadata"] = json.loads(metadata_header)

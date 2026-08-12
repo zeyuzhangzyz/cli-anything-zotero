@@ -8,6 +8,14 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done
 
 ## Now — post-1.2 polish
 
+- [x] Safe-fork tests and documentation on `codex/safe-bridge`
+- [x] Per-profile Bridge token and explicit Origin rejection
+- [x] Remove public arbitrary-JS CLI command
+- [x] Disable direct-SQLite CLI mutations
+- [x] Make item deletion recoverable through Zotero Trash
+- [ ] Replace eval transport with allow-listed RPC
+- [ ] Isolated-profile smoke test; no live-library mutation before user approval
+
 - [x] merge preview SQLite fallback
 - [x] audit log (`audit path` / `audit tail`)
 - [x] Live smoke: audit after write + merge preview

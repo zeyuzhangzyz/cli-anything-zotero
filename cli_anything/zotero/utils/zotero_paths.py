@@ -3,6 +3,7 @@ from __future__ import annotations
 import configparser
 import json
 import os
+import secrets
 import re
 import shutil
 import zipfile
@@ -317,6 +318,42 @@ def _plugin_source_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "plugin" / "zotero-cli-bridge"
 
 
+BRIDGE_TOKEN_FILENAME = "cli-anything-zotero-bridge-token"
+BRIDGE_TOKEN_PLACEHOLDER = "__CLI_ANYTHING_ZOTERO_BRIDGE_TOKEN__"
+
+
+def bridge_token_path(profile_dir: Path | None) -> Path | None:
+    if profile_dir is None:
+        return None
+    return Path(profile_dir) / BRIDGE_TOKEN_FILENAME
+
+
+def load_bridge_token(profile_dir: Path | None) -> str | None:
+    path = bridge_token_path(profile_dir)
+    if path is None or not path.is_file():
+        return None
+    try:
+        token = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return token or None
+
+
+def ensure_bridge_token(profile_dir: Path) -> str:
+    path = bridge_token_path(profile_dir)
+    assert path is not None
+    existing = load_bridge_token(profile_dir)
+    if existing:
+        return existing
+    token = secrets.token_urlsafe(32)
+    path.write_text(token + "\n", encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return token
+
+
 def bundled_plugin_version() -> str | None:
     """Return the CLI Bridge version bundled with this Python package."""
     manifest = _plugin_source_dir() / "manifest.json"
@@ -365,10 +402,16 @@ def install_plugin_xpi(profile_dir: Path) -> Path:
     ext_dir = find_extensions_dir(profile_dir)
     ext_dir.mkdir(parents=True, exist_ok=True)
 
+    token = ensure_bridge_token(profile_dir)
+    bootstrap_text = bootstrap.read_text(encoding="utf-8")
+    if BRIDGE_TOKEN_PLACEHOLDER not in bootstrap_text:
+        raise RuntimeError("CLI Bridge token placeholder is missing from bootstrap.js")
+    bootstrap_text = bootstrap_text.replace(BRIDGE_TOKEN_PLACEHOLDER, token)
+
     xpi_path = ext_dir / f"{PLUGIN_ADDON_ID}.xpi"
     with zipfile.ZipFile(xpi_path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.write(manifest, "manifest.json")
-        zf.write(bootstrap, "bootstrap.js")
+        zf.writestr("bootstrap.js", bootstrap_text)
     return xpi_path
 
 
@@ -377,10 +420,15 @@ def uninstall_plugin(profile_dir: Path | None) -> bool:
     if profile_dir is None:
         return False
     xpi = find_extensions_dir(profile_dir) / f"{PLUGIN_ADDON_ID}.xpi"
+    removed = False
     if xpi.is_file():
         xpi.unlink()
-        return True
-    return False
+        removed = True
+    token_path = bridge_token_path(profile_dir)
+    if token_path and token_path.is_file():
+        token_path.unlink()
+        removed = True
+    return removed
 
 
 def ensure_local_api_enabled(profile_dir: Path | None) -> Optional[Path]:

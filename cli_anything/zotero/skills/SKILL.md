@@ -189,7 +189,7 @@ zotero-cli item update ITEM_KEY --field title="New Title" --field DOI="10.1234/x
 # Add/remove tags
 zotero-cli item tag ITEM_KEY --add "important" --remove "unread"
 
-# Delete item (requires --confirm)
+# Move item to Zotero Trash (restorable; requires --confirm)
 zotero-cli item delete ITEM_KEY --confirm
 ```
 
@@ -227,9 +227,6 @@ zotero-cli collection remove-item COLLECTION_KEY ITEM_KEY
 # Trigger Zotero sync
 zotero-cli sync
 
-# Execute arbitrary Zotero JavaScript
-zotero-cli js "return Zotero.Items.getAll(1).length;" --wait 5
-
 # Interactive REPL
 zotero-cli repl
 ```
@@ -247,6 +244,8 @@ zotero-cli repl
 - **All platforms**: Works on macOS, Windows, and Linux with the JS Bridge plugin installed.
 - **Zotero desktop must be running**: This is a hard prerequisite (not optional). Use `zotero-cli --json app doctor` / `app launch` if it is closed. Do **not** invent cloud-only or read-only degraded workflows.
 - **JS Bridge plugin required**: Install via `zotero-cli app install-plugin`. Once installed, all JS bridge commands work silently.
+- **Safe build boundary**: The public arbitrary-JavaScript command and direct-SQLite mutation paths are disabled. Item deletion moves items to Zotero Trash, and collection deletion retains its items.
+- **Confirmation boundary**: Show dry-run or candidate results before duplicate merges or deletions, and obtain explicit user confirmation before applying them.
 - **Semantic search**: Requires `ZOTERO_EMBED_API`, `ZOTERO_EMBED_MODEL`, and `ZOTERO_EMBED_KEY` environment variables, plus a pre-built vector index at `ZOTERO_VECTOR_DB`.
 - **Item references**: Most commands accept a Zotero item key (8-char alphanumeric like `9LPV3KTS`), title fragment, or numeric ID.
 - **Collection references**: Accept collection key or numeric ID.

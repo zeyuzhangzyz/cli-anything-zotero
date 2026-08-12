@@ -10,7 +10,7 @@ from typing import Any
 import click
 
 from cli_anything.zotero import __version__
-from cli_anything.zotero.core import analysis, catalog, discovery, docx as docx_tools, docx_static, docx_zoterify, experimental, imports, jsbridge, metrics, notes, rendering, semantic, session as session_mod
+from cli_anything.zotero.core import analysis, catalog, discovery, docx as docx_tools, docx_static, docx_zoterify, imports, jsbridge, metrics, notes, rendering, semantic, session as session_mod
 from cli_anything.zotero.utils import zotero_paths
 from cli_anything.zotero.utils.repl_skin import ReplSkin
 
@@ -251,7 +251,10 @@ def current_bridge(ctx: click.Context) -> jsbridge.JSBridgeClient:
     cached = root.obj.get("bridge")
     if cached is None:
         runtime = current_runtime(ctx)
-        cached = jsbridge.JSBridgeClient(port=runtime.environment.port)
+        cached = jsbridge.JSBridgeClient(
+            port=runtime.environment.port,
+            token=zotero_paths.load_bridge_token(runtime.environment.profile_dir),
+        )
         root.obj["bridge"] = cached
     return cached
 
@@ -354,14 +357,6 @@ def _print_collection_tree(nodes: list[dict[str, Any]], level: int = 0) -> None:
     for node in nodes:
         click.echo(f"{prefix}- {node['collectionName']} [{node['collectionID']}]")
         _print_collection_tree(node.get("children", []), level + 1)
-
-
-def _require_experimental_flag(enabled: bool, command_name: str) -> None:
-    if not enabled:
-        raise click.ClickException(
-            f"`{command_name}` is experimental and writes directly to zotero.sqlite. "
-            "Pass --experimental to continue."
-        )
 
 
 def _normalize_session_library(runtime: discovery.RuntimeContext, library_ref: str) -> int:
@@ -809,12 +804,7 @@ def collection_create_command(
 ) -> int:
     runtime = current_runtime(ctx)
     if experimental_mode:
-        emit(
-            ctx,
-            experimental.create_collection(
-                runtime, name, parent_ref=parent_ref, session=current_session(),
-            ),
-        )
+        raise click.ClickException("Direct zotero.sqlite writes are disabled in the safe build.")
     else:
         # Prefer JS Bridge (works while Zotero is running)
         result = current_bridge(ctx).create_collection(
@@ -934,12 +924,11 @@ def collection_remove_item_command(ctx: click.Context, collection_key: str, item
 
 @collection.command("delete")
 @click.argument("collection_key")
-@click.option("--delete-items", is_flag=True, help="Also delete all items in the collection.")
 @click.option("--confirm", is_flag=True, required=True, help="Required to confirm deletion.")
 @click.pass_context
-def collection_delete_command(ctx: click.Context, collection_key: str, delete_items: bool, confirm: bool) -> int:
-    """Delete a collection (via JS bridge). Requires --confirm."""
-    result = current_bridge(ctx).delete_collection(collection_key, delete_items=delete_items)
+def collection_delete_command(ctx: click.Context, collection_key: str, confirm: bool) -> int:
+    """Delete a collection without deleting its items. Requires --confirm."""
+    result = current_bridge(ctx).delete_collection(collection_key, delete_items=False)
     return emit_js(ctx, result)
 
 
@@ -951,16 +940,6 @@ def collection_delete_command(ctx: click.Context, collection_key: str, delete_it
 def collection_rename_command(ctx: click.Context, collection_key: str, name: str | None, parent_key: str | None) -> int:
     """Rename or move a collection (via JS bridge)."""
     result = current_bridge(ctx).update_collection(collection_key, name=name, parent_key=parent_key)
-    return emit_js(ctx, result)
-
-
-@cli.command("js")
-@click.argument("code")
-@click.option("--wait", default=3, help="Seconds to wait for execution.")
-@click.pass_context
-def js_command(ctx: click.Context, code: str, wait: int) -> int:
-    """Execute arbitrary JavaScript in Zotero's JS console (via JS bridge)."""
-    result = current_bridge(ctx).execute_js(code, wait_seconds=wait)
     return emit_js(ctx, result)
 
 
@@ -1345,13 +1324,20 @@ def item_analyze_command(
 @click.option("--experimental", "experimental_mode", is_flag=True, help="Force experimental direct SQLite write mode (Zotero must be closed).")
 @click.pass_context
 def item_add_to_collection_command(ctx: click.Context, item_ref: str, collection_ref: str, experimental_mode: bool) -> int:
-    runtime = current_runtime(ctx)
     if experimental_mode:
-        emit(ctx, experimental.add_item_to_collection(runtime, item_ref, collection_ref, session=current_session()))
-    else:
-        result = current_bridge(ctx).add_to_collection(item_ref, collection_ref)
-        emit_js(ctx, result)
-    return 0
+        raise click.ClickException("Direct zotero.sqlite writes are disabled in the safe build.")
+    runtime = current_runtime(ctx)
+    session = current_session()
+    item_record = catalog.get_item(runtime, item_ref, session=session)
+    collection_record = catalog.get_collection(runtime, collection_ref, session=session)
+    if item_record["libraryID"] != collection_record["libraryID"]:
+        raise click.ClickException("Item and collection must belong to the same Zotero library.")
+    result = current_bridge(ctx).add_to_collection(
+        item_record["key"],
+        collection_record["key"],
+        library_id=int(item_record["libraryID"]),
+    )
+    return emit_js(ctx, result)
 
 
 @item.command("move-to-collection")
@@ -1369,19 +1355,24 @@ def item_move_to_collection_command(
     all_other_collections: bool,
     experimental_mode: bool,
 ) -> int:
-    _require_experimental_flag(experimental_mode, "item move-to-collection")
-    emit(
-        ctx,
-        experimental.move_item_to_collection(
-            current_runtime(ctx),
-            item_ref,
-            collection_ref,
-            from_refs=list(from_refs),
-            all_other_collections=all_other_collections,
-            session=current_session(),
-        ),
+    if experimental_mode:
+        raise click.ClickException("Direct zotero.sqlite writes are disabled in the safe build.")
+    runtime = current_runtime(ctx)
+    session = current_session()
+    item_record = catalog.get_item(runtime, item_ref, session=session)
+    target_record = catalog.get_collection(runtime, collection_ref, session=session)
+    source_records = [catalog.get_collection(runtime, ref, session=session) for ref in from_refs]
+    collection_records = [target_record, *source_records]
+    if any(record["libraryID"] != item_record["libraryID"] for record in collection_records):
+        raise click.ClickException("Item and all collections must belong to the same Zotero library.")
+    result = current_bridge(ctx).move_to_collection(
+        item_record["key"],
+        target_record["key"],
+        from_keys=[record["key"] for record in source_records],
+        all_other_collections=all_other_collections,
+        library_id=int(item_record["libraryID"]),
     )
-    return 0
+    return emit_js(ctx, result)
 
 
 @item.command("search-fulltext")
@@ -1445,11 +1436,11 @@ def item_metrics_command(ctx: click.Context, ref: str, is_pmid: bool) -> int:
 @click.option("--confirm", is_flag=True, help="Confirm deletion. Required to prevent accidental deletions.")
 @click.pass_context
 def item_delete_command(ctx: click.Context, item_key: str, confirm: bool) -> int:
-    """Delete a Zotero item permanently (via JS bridge)."""
+    """Move a Zotero item to the trash (via JS bridge)."""
     if not confirm:
         raise click.ClickException(
-            f"Deleting item '{item_key}' is irreversible. "
-            "Pass --confirm to proceed."
+            f"Moving item '{item_key}' to the Zotero trash requires confirmation. "
+            "Pass --confirm to proceed; the item remains restorable."
         )
     result = current_bridge(ctx).delete_item(item_key)
     return emit_js(ctx, result)

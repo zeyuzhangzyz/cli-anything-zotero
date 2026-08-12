@@ -1,7 +1,18 @@
 # Roadmap — cli-anything-zotero
 
-Last updated: 2026-07-22  
+Last updated: 2026-08-12
 Current release: **v1.2.1** (CLI Bridge plugin **1.2.1**)
+
+## Safe-fork hardening (in progress)
+
+- [x] Authenticate Bridge calls with a per-profile installation token.
+- [x] Remove the public arbitrary-JavaScript CLI command.
+- [x] Disable direct writes to `zotero.sqlite` in the CLI.
+- [x] Move deleted items to Zotero Trash; never erase them directly.
+- [x] Force collection deletion to retain all items.
+- [ ] Replace the eval transport with a versioned, allow-listed RPC protocol.
+- [ ] Add preflight backup and review artifacts before duplicate merge actions.
+- [ ] Validate on an isolated Zotero profile before considering live installation.
 
 ## Positioning
 

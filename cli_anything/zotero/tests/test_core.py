@@ -142,11 +142,50 @@ class PathDiscoveryTests(unittest.TestCase):
             self.assertEqual(zotero_app["strict_min_version"], "6.999")
             self.assertEqual(zotero_app["strict_max_version"], "9.0.*")
 
+            token = zotero_paths.load_bridge_token(env["profile_dir"])
+            self.assertIsNotNone(token)
+            self.assertGreaterEqual(len(token), 32)
+            with zipfile.ZipFile(xpi_path) as zf:
+                bootstrap = zf.read("bootstrap.js").decode("utf-8")
+            self.assertNotIn(zotero_paths.BRIDGE_TOKEN_PLACEHOLDER, bootstrap)
+            self.assertIn(token, bootstrap)
+
+            self.assertTrue(zotero_paths.uninstall_plugin(env["profile_dir"]))
+            self.assertFalse(xpi_path.exists())
+            self.assertIsNone(zotero_paths.load_bridge_token(env["profile_dir"]))
+
     def test_find_executable_returns_none_when_unresolved(self):
         with mock.patch.dict("os.environ", {}, clear=True):
             with mock.patch("cli_anything.zotero.utils.zotero_paths.shutil.which", return_value=None):
                 with mock.patch("pathlib.Path.exists", return_value=False):
                     self.assertIsNone(zotero_paths.find_executable(env={}))
+
+
+class JSBridgeSecurityTests(unittest.TestCase):
+    def test_client_sends_per_install_token(self):
+        with fake_zotero_http_server() as server:
+            client = jsbridge.JSBridgeClient(port=server["port"], token="test-secret")
+            result = client.execute_js("return 'ok';")
+
+        self.assertTrue(result["ok"])
+        bridge_call = next(call for call in server["calls"] if call["path"] == "/cli-bridge/eval")
+        self.assertEqual(bridge_call["bridge_token"], "test-secret")
+
+    def test_delete_item_moves_to_trash_instead_of_erasing(self):
+        client = jsbridge.JSBridgeClient(token="test-secret")
+        with mock.patch.object(client, "execute_js", return_value={"ok": True, "data": "TRASHED"}) as execute:
+            client.delete_item("ITEMKEY1")
+
+        code = execute.call_args.args[0]
+        self.assertIn("item.deleted = true", code)
+        self.assertNotIn("eraseTx", code)
+
+    def test_collection_delete_refuses_item_deletion(self):
+        client = jsbridge.JSBridgeClient(token="test-secret")
+        result = client.delete_collection("COLLKEY1", delete_items=True)
+
+        self.assertFalse(result["ok"])
+        self.assertIn("disabled", result["error"])
 
 
 class DocxCitationInspectionTests(unittest.TestCase):

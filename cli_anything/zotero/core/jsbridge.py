@@ -45,21 +45,6 @@ _MENU_PATHS = {
     "zh": 'click menu item "Run JavaScript" of menu "开发者" of menu item "开发者" of menu "工具" of menu bar 1',
 }
 
-# Registration JS — adds the /cli-bridge/eval HTTP endpoint to Zotero
-_REGISTER_JS = (
-    "var ep = function() {}; "
-    "ep.prototype = {supportedMethods: ['POST'], supportedDataTypes: ['text/plain'], "
-    "permitBookmarklet: false, "
-    "init: async function(options) { "
-    "try { var result = await eval('(async () => {' + options.data + '})()'); "
-    "return [200, 'application/json', JSON.stringify(result)]; "
-    "} catch(e) { return [500, 'application/json', JSON.stringify({error: e.message})]; } "
-    "}}; "
-    "Zotero.Server.Endpoints['/cli-bridge/eval'] = ep; "
-    "return 'registered';"
-)
-
-
 # ── Private transport helpers ────────────────────────────────────────
 
 def _check_applescript_platform() -> None:
@@ -74,12 +59,19 @@ def _bridge_url(port: int) -> str:
     return f"http://localhost:{port}/cli-bridge/eval"
 
 
-def _bridge_endpoint_active(port: int) -> bool:
+def _auth_headers(token: str | None) -> dict[str, str]:
+    headers = {"Content-Type": "text/plain"}
+    if token:
+        headers["X-Zotero-CLI-Token"] = token
+    return headers
+
+
+def _bridge_endpoint_active(port: int, token: str | None = None) -> bool:
     try:
         req = urllib.request.Request(
             _bridge_url(port),
             data=b"return 'ping';",
-            headers={"Content-Type": "text/plain"},
+            headers=_auth_headers(token),
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=3) as resp:
@@ -108,12 +100,12 @@ def _format_bridge_error(err: Any) -> str:
     return str(err)
 
 
-def _execute_http(code: str, *, port: int, timeout: int = 30) -> dict:
+def _execute_http(code: str, *, port: int, token: str | None = None, timeout: int = 30) -> dict:
     try:
         req = urllib.request.Request(
             _bridge_url(port),
             data=code.encode("utf-8"),
-            headers={"Content-Type": "text/plain"},
+            headers=_auth_headers(token),
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -249,30 +241,18 @@ class JSBridgeClient:
     and JS Bridge always talk to the same Zotero instance.
     """
 
-    def __init__(self, port: int = _DEFAULT_PORT) -> None:
+    def __init__(self, port: int = _DEFAULT_PORT, token: str | None = None) -> None:
         self.port = port
+        self.token = token or os.environ.get("ZOTERO_CLI_BRIDGE_TOKEN")
 
     # ── Core ──────────────────────────────────────────────────────
 
     def bridge_endpoint_active(self) -> bool:
-        return _bridge_endpoint_active(self.port)
+        return _bridge_endpoint_active(self.port, self.token)
 
     def ensure_bridge(self) -> dict:
         if self.bridge_endpoint_active():
             return {"ok": True, "data": "HTTP bridge already active", "error": None}
-
-        if sys.platform == "darwin":
-            warnings.warn(
-                "AppleScript bridge registration is deprecated. "
-                "Install the CLI Bridge plugin instead: "
-                "zotero-cli app install-plugin",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            _execute_applescript(_REGISTER_JS, wait_seconds=4, capture=True)
-            if self.bridge_endpoint_active():
-                return {"ok": True, "data": "HTTP bridge registered via AppleScript (deprecated)", "error": None}
-            return {"ok": False, "data": None, "error": "Failed to register HTTP bridge"}
 
         return {
             "ok": False,
@@ -287,13 +267,18 @@ class JSBridgeClient:
     def execute_js(self, code: str, *, wait_seconds: int = 3, capture: bool = True) -> dict:
         """Execute JavaScript in Zotero via HTTP bridge (or AppleScript fallback)."""
         if self.bridge_endpoint_active():
-            return _execute_http(code, port=self.port, timeout=max(wait_seconds, 10))
+            return _execute_http(code, port=self.port, token=self.token, timeout=max(wait_seconds, 10))
 
         reg = self.ensure_bridge()
         if reg["ok"] and self.bridge_endpoint_active():
-            return _execute_http(code, port=self.port, timeout=max(wait_seconds, 10))
+            return _execute_http(code, port=self.port, token=self.token, timeout=max(wait_seconds, 10))
 
         if sys.platform == "darwin":
+            warnings.warn(
+                "Using the macOS GUI fallback because the authenticated CLI Bridge is unavailable.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             return _execute_applescript(code, wait_seconds=wait_seconds, capture=capture)
 
         return reg
@@ -313,7 +298,7 @@ class JSBridgeClient:
                     "restart Zotero, then verify with: zotero-cli app plugin-status"
                 ),
             }
-        return _execute_http(code, port=self.port, timeout=max(wait_seconds, 10))
+        return _execute_http(code, port=self.port, token=self.token, timeout=max(wait_seconds, 10))
 
     # ── Item operations ───────────────────────────────────────────
 
@@ -397,8 +382,8 @@ class JSBridgeClient:
             f"var item = Zotero.Items.getByLibraryAndKey({library_id}, '{item_key}'); "
             f"if (!item) {{ return 'ERROR: item {item_key} not found'; }} "
             f"var title = item.getField('title').substring(0,60); "
-            f"await item.eraseTx(); "
-            f"return 'DELETED: ' + title;"
+            f"item.deleted = true; await item.saveTx(); "
+            f"return 'TRASHED: ' + title;"
         )
         return self.execute_js(js, wait_seconds=4)
 
@@ -616,6 +601,33 @@ class JSBridgeClient:
         )
         return self.execute_js(js, wait_seconds=5)
 
+    def move_to_collection(
+        self,
+        item_key: str,
+        collection_key: str,
+        *,
+        from_keys: list[str] | None = None,
+        all_other_collections: bool = False,
+        library_id: int = 1,
+    ) -> dict:
+        from_json = json.dumps(from_keys or [])
+        js = (
+            f"var item = Zotero.Items.getByLibraryAndKey({library_id}, '{item_key}'); "
+            f"if (!item) {{ return 'ERROR: item {item_key} not found'; }} "
+            f"var target = Zotero.Collections.getByLibraryAndKey({library_id}, '{collection_key}'); "
+            f"if (!target) {{ return 'ERROR: collection {collection_key} not found'; }} "
+            f"var fromKeys = {from_json}; "
+            "item.addToCollection(target.id); "
+            "for (var cid of item.getCollections()) { "
+            "  if (cid === target.id) continue; "
+            "  var col = Zotero.Collections.get(cid); "
+            f"  if ({str(bool(all_other_collections)).lower()} || (col && fromKeys.includes(col.key))) item.removeFromCollection(cid); "
+            "} "
+            "await item.saveTx(); "
+            "return {ok:true, key:item.key, target:target.key, collections:item.getCollections()};"
+        )
+        return self.execute_js(js, wait_seconds=5)
+
     def remove_from_collection(self, item_key: str, collection_key: str, *, library_id: int = 1) -> dict:
         js = (
             f"var item = Zotero.Items.getByLibraryAndKey({library_id}, '{item_key}'); "
@@ -647,11 +659,17 @@ class JSBridgeClient:
         return self.execute_js(js, wait_seconds=4)
 
     def delete_collection(self, collection_key: str, *, delete_items: bool = False, library_id: int = 1) -> dict:
+        if delete_items:
+            return {
+                "ok": False,
+                "data": None,
+                "error": "Deleting a collection's items is disabled in the safe build.",
+            }
         js = (
             f"var col = Zotero.Collections.getByLibraryAndKey({library_id}, '{collection_key}'); "
             f"if (!col) {{ return 'ERROR: collection {collection_key} not found'; }} "
             f"var name = col.name; "
-            f"{'await col.eraseTx();' if delete_items else 'await col.eraseTx({deleteItems: false});'} "
+            "await col.eraseTx({deleteItems: false}); "
             f"return 'DELETED: collection ' + name;"
         )
         return self.execute_js(js, wait_seconds=4)
@@ -805,7 +823,7 @@ def _default_port() -> int:
 
 
 def bridge_endpoint_active() -> bool:
-    return _bridge_endpoint_active(_default_port())
+    return _bridge_endpoint_active(_default_port(), os.environ.get("ZOTERO_CLI_BRIDGE_TOKEN"))
 
 
 def ensure_bridge() -> dict:
