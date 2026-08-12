@@ -438,27 +438,14 @@ def add_file(
                     error=None if attach.get("ok") else attach.get("error"),
                 )
 
-        # Standalone PDF attachment import via bridge
-        abs_path = str(source.resolve()).replace("\\", "\\\\").replace("'", "\\'")
-        title = source.stem.replace("'", "\\'")
-        js = (
-            f"var att = await Zotero.Attachments.importFromFile({{file: '{abs_path}'}}); "
-            f"if (!att) {{ return {{ok:false, error:'importFromFile returned empty'}}; }} "
-            f"att.setField('title', '{title}'); "
-            f"await att.saveTx(); "
+        # Standalone PDF attachment import via a fixed RPC operation
+        transport = bridge.import_standalone_pdf(
+            str(source.resolve()),
+            title=source.stem,
+            collection_key=collection_key,
+            tags=[str(tag) for tag in (tags or [])],
+            library_id=library_id,
         )
-        if collection_key:
-            js += (
-                f"var col = Zotero.Collections.getByLibraryAndKey({library_id}, '{collection_key}'); "
-                f"if (col) {{ att.addToCollection(col.id); await att.saveTx(); }} "
-            )
-        if tags:
-            for t in tags:
-                safe = str(t).replace("'", "\\'")
-                js += f"att.addTag('{safe}'); "
-            js += "await att.saveTx(); "
-        js += "return {ok:true, key: att.key, title: att.getField('title')};"
-        transport = bridge.execute_js(js, wait_seconds=30)
         data = transport.get("data") if transport.get("ok") else None
         if isinstance(data, dict) and data.get("ok"):
             return result_payload(

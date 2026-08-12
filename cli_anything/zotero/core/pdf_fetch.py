@@ -1,7 +1,7 @@
 """Open-access PDF cascade for agent workflows.
 
 Order (default):
-  1) Zotero built-in Find Available PDF (JS bridge)
+  1) Zotero built-in Find Available PDF (RPC bridge)
   2) Unpaywall
   3) EuropePMC / PMC
   4) bioRxiv / medRxiv (10.1101 / 10.64898)

@@ -1,10 +1,10 @@
 # cli-anything-zotero
 
 > **Safe-fork development branch:** this checkout hardens upstream v1.2.1 for
-> review-first local library maintenance. The Bridge uses a per-profile token,
-> the public arbitrary-JavaScript command is removed, direct SQLite writes are
-> disabled, item deletion moves items to Zotero Trash, and collection deletion
-> always retains its items. It has not been installed into a live Zotero profile.
+> review-first local library maintenance. The Bridge is a versioned, allow-listed
+> JSON RPC protocol with a per-profile token; arbitrary JavaScript and direct
+> SQLite writes are absent. Item trash, collection deletion, and merges require
+> an expiring preview plan. It has not been installed into a live Zotero profile.
 
 [![PyPI](https://img.shields.io/pypi/v/cli-anything-zotero?color=blue)](https://pypi.org/project/cli-anything-zotero/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://python.org)
@@ -41,7 +41,7 @@ This tool is designed to be **used by AI, not memorized by you**. After a simple
 
 ## What It Does
 
-Built on [CLI-Anything](https://github.com/HKUDS/CLI-Anything) by [HKUDS](https://github.com/HKUDS), this tool gives AI agents access to your local Zotero library through an authenticated **JS Bridge**. The current bridge still evaluates internal operation snippets, so its token is defense in depth against unauthenticated callers, not a sandbox against malicious software running as the same OS user.
+Built on [CLI-Anything](https://github.com/HKUDS/CLI-Anything) by [HKUDS](https://github.com/HKUDS), this tool gives AI agents access to your local Zotero library through an authenticated **RPC Bridge**. The plugin dispatches only documented operation names and never interprets request content as code. The token blocks anonymous local callers; it is not a sandbox against malicious software running as the same OS user.
 
 **Prerequisite:** the **Zotero desktop app must be running**. This is intentional — we automate the local client (Connector, Local API, CLI Bridge), not a cloud-only API substitute.
 
@@ -54,7 +54,8 @@ Built on [CLI-Anything](https://github.com/HKUDS/CLI-Anything) by [HKUDS](https:
 - **DOCX citations** — turn `{{zotero:ITEMKEY}}` placeholders into static text or refreshable Zotero fields (see below)
 - **Advanced** — semantic search with local embeddings and AI analysis
 
-All write operations run locally through the JS Bridge — no API key or internet connection required.
+Privileged writes run locally through the RPC Bridge. Metadata translators,
+PDF retrieval, and Zotero sync may still require internet access.
 
 ### DOCX citations: static vs dynamic
 
@@ -63,7 +64,7 @@ AI-authored drafts should use placeholders such as `{{zotero:ITEMKEY}}` or
 
 | Mode | Command | Output | Extra software |
 |------|---------|--------|----------------|
-| **Static** (default for simple finals) | `docx render-citations` or `docx cite --mode static` | Plain-text citations + static bibliography | **No.** Only `pip install` + JS Bridge + running Zotero (Local API). |
+| **Static** (default for simple finals) | `docx render-citations` or `docx cite --mode static` | Plain-text citations + static bibliography | **No.** Only `pip install` + RPC Bridge + running Zotero (Local API). |
 | **Dynamic** (refreshable fields) | `docx insert-citations` or `docx cite --mode dynamic` | Real Zotero fields in Word/LibreOffice + refreshable bibliography | **Yes — extra stack required** (see table below). |
 | **Auto** | `docx cite --mode auto` | Picks dynamic if the stack is ready, else static | Same as dynamic when available |
 
@@ -121,7 +122,7 @@ pip install cli-anything-zotero
 
 This installs the `zotero-cli` command. The old `cli-anything-zotero` command remains as a compatibility alias.
 
-### Step 2: Install the JS Bridge Plugin (one-time, both modes)
+### Step 2: Install the RPC Bridge Plugin (one-time, both modes)
 
 ```bash
 zotero-cli app install-plugin
@@ -132,7 +133,8 @@ First install requires manual steps in Zotero:
 2. In Zotero: **Tools → Plugins → gear icon → Install Plugin From File...**
 3. Select the `.xpi` file, then **restart Zotero**
 
-> After the first install, future upgrades via `app install-plugin` are automatic.
+> Every build rotates the Bridge token. For safety, upgrades remain an explicit
+> install-through-Zotero action; the CLI does not make the plugin install itself.
 
 For existing users upgrading to the dynamic DOCX citation workflow, update both
 the Python package and the Zotero bridge plugin:
@@ -321,7 +323,7 @@ There are several great tools in the Zotero ecosystem. Each has different streng
 
 | | **cli-anything-zotero** | [zotero-mcp](https://github.com/54yyyu/zotero-mcp) | [zotero-cli-cc](https://github.com/Agents365-ai/zotero-cli-cc) | [pyzotero-cli](https://github.com/chriscarrollsmith/pyzotero-cli) |
 |---|---|---|---|---|
-| **Approach** | Local JS Bridge | Web API + MCP | Web API + CLI | Web API + CLI |
+| **Approach** | Local RPC Bridge | Web API + MCP | Web API + CLI | Web API + CLI |
 | **Best for** | Local-first, full control | MCP-native workflows | Agent-driven research | Scripting & automation |
 | **Write ops** | Local (no API key) | Via Web API | Via Web API | Via Web API |
 | **MCP support** | Legacy via v0.9.5 | Yes | 45 tools | No |

@@ -2,18 +2,14 @@ from __future__ import annotations
 
 import html
 import os
-import random
 import re
-import shutil
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any, Optional
 from urllib.parse import unquote, urlparse
 
 
-KEY_ALPHABET = "23456789ABCDEFGHIJKLMNPQRSTUVWXYZ"
 NOTE_PREVIEW_LENGTH = 160
 _TAG_RE = re.compile(r"<[^>]+>")
 
@@ -28,15 +24,6 @@ def connect_readonly(sqlite_path: Path | str) -> sqlite3.Connection:
         raise FileNotFoundError(f"Zotero database not found: {path}")
     uri = f"file:{path.as_posix()}?mode=ro&immutable=1"
     connection = sqlite3.connect(uri, uri=True, timeout=1.0)
-    connection.row_factory = sqlite3.Row
-    return connection
-
-
-def connect_writable(sqlite_path: Path | str) -> sqlite3.Connection:
-    path = Path(sqlite_path).resolve()
-    if not path.exists():
-        raise FileNotFoundError(f"Zotero database not found: {path}")
-    connection = sqlite3.connect(path, timeout=30.0)
     connection.row_factory = sqlite3.Row
     return connection
 
@@ -63,23 +50,6 @@ def normalize_library_ref(library_ref: str | int) -> int:
     if text.isdigit():
         return int(text)
     raise RuntimeError(f"Unsupported library reference: {library_ref}")
-
-
-def _timestamp_text() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-
-
-def generate_object_key(length: int = 8) -> str:
-    chooser = random.SystemRandom()
-    return "".join(chooser.choice(KEY_ALPHABET) for _ in range(length))
-
-
-def backup_database(sqlite_path: Path | str) -> Path:
-    source = Path(sqlite_path).resolve()
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
-    backup = source.with_name(f"{source.stem}.backup-{timestamp}{source.suffix}")
-    shutil.copy2(source, backup)
-    return backup
 
 
 def note_html_to_text(note_html: str | None) -> str:
@@ -659,37 +629,7 @@ def create_collection_record(
     library_id: int,
     parent_collection_id: int | None = None,
 ) -> dict[str, Any]:
-    if not name.strip():
-        raise RuntimeError("Collection name must not be empty")
-    backup_path = backup_database(sqlite_path)
-    timestamp = _timestamp_text()
-    with closing(connect_writable(sqlite_path)) as conn:
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            cursor = conn.execute(
-                """
-                INSERT INTO collections (
-                    collectionName,
-                    parentCollectionID,
-                    clientDateModified,
-                    libraryID,
-                    key,
-                    version,
-                    synced
-                )
-                VALUES (?, ?, ?, ?, ?, 0, 0)
-                """,
-                (name.strip(), parent_collection_id, timestamp, int(library_id), generate_object_key()),
-            )
-            collection_id = int(cursor.lastrowid)
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-    created = resolve_collection(sqlite_path, collection_id)
-    assert created is not None
-    created["backupPath"] = str(backup_path)
-    return created
+    raise RuntimeError("Direct zotero.sqlite writes are disabled; use the authenticated RPC Bridge.")
 
 
 def add_item_to_collection_record(
@@ -698,38 +638,7 @@ def add_item_to_collection_record(
     item_id: int,
     collection_id: int,
 ) -> dict[str, Any]:
-    backup_path = backup_database(sqlite_path)
-    with closing(connect_writable(sqlite_path)) as conn:
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute(
-                "SELECT 1 FROM collectionItems WHERE collectionID = ? AND itemID = ?",
-                (int(collection_id), int(item_id)),
-            ).fetchone()
-            created = False
-            order_index = None
-            if not existing:
-                row = conn.execute(
-                    "SELECT COALESCE(MAX(orderIndex), -1) + 1 AS nextIndex FROM collectionItems WHERE collectionID = ?",
-                    (int(collection_id),),
-                ).fetchone()
-                order_index = int(row["nextIndex"]) if row else 0
-                conn.execute(
-                    "INSERT INTO collectionItems (collectionID, itemID, orderIndex) VALUES (?, ?, ?)",
-                    (int(collection_id), int(item_id), order_index),
-                )
-                created = True
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-    return {
-        "backupPath": str(backup_path),
-        "created": created,
-        "collectionID": int(collection_id),
-        "itemID": int(item_id),
-        "orderIndex": order_index,
-    }
+    raise RuntimeError("Direct zotero.sqlite writes are disabled; use the authenticated RPC Bridge.")
 
 
 def move_item_between_collections_record(
@@ -739,44 +648,4 @@ def move_item_between_collections_record(
     target_collection_id: int,
     source_collection_ids: list[int],
 ) -> dict[str, Any]:
-    backup_path = backup_database(sqlite_path)
-    with closing(connect_writable(sqlite_path)) as conn:
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute(
-                "SELECT 1 FROM collectionItems WHERE collectionID = ? AND itemID = ?",
-                (int(target_collection_id), int(item_id)),
-            ).fetchone()
-            added_to_target = False
-            if not existing:
-                row = conn.execute(
-                    "SELECT COALESCE(MAX(orderIndex), -1) + 1 AS nextIndex FROM collectionItems WHERE collectionID = ?",
-                    (int(target_collection_id),),
-                ).fetchone()
-                next_index = int(row["nextIndex"]) if row else 0
-                conn.execute(
-                    "INSERT INTO collectionItems (collectionID, itemID, orderIndex) VALUES (?, ?, ?)",
-                    (int(target_collection_id), int(item_id), next_index),
-                )
-                added_to_target = True
-
-            removed = 0
-            for source_collection_id in source_collection_ids:
-                if int(source_collection_id) == int(target_collection_id):
-                    continue
-                cursor = conn.execute(
-                    "DELETE FROM collectionItems WHERE collectionID = ? AND itemID = ?",
-                    (int(source_collection_id), int(item_id)),
-                )
-                removed += int(cursor.rowcount)
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-    return {
-        "backupPath": str(backup_path),
-        "itemID": int(item_id),
-        "targetCollectionID": int(target_collection_id),
-        "removedCount": removed,
-        "addedToTarget": added_to_target,
-    }
+    raise RuntimeError("Direct zotero.sqlite writes are disabled; use the authenticated RPC Bridge.")

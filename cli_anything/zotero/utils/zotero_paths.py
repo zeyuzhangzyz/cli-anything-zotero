@@ -354,6 +354,25 @@ def ensure_bridge_token(profile_dir: Path) -> str:
     return token
 
 
+def rotate_bridge_token(profile_dir: Path) -> str:
+    """Replace the profile's Bridge token and return the new secret.
+
+    XPI builds call this unconditionally so an old copied plugin/token pair
+    cannot retain access after a reinstall.
+    """
+    path = bridge_token_path(profile_dir)
+    assert path is not None
+    token = secrets.token_urlsafe(32)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(token + "\n", encoding="utf-8")
+    try:
+        os.chmod(temporary, 0o600)
+    except OSError:
+        pass
+    os.replace(temporary, path)
+    return token
+
+
 def bundled_plugin_version() -> str | None:
     """Return the CLI Bridge version bundled with this Python package."""
     manifest = _plugin_source_dir() / "manifest.json"
@@ -389,9 +408,11 @@ def plugin_update_available(profile_dir: Path | None) -> bool:
 
 
 def install_plugin_xpi(profile_dir: Path) -> Path:
-    """Build the .xpi from bundled sources and install it into the Zotero profile.
+    """Build a tokenized XPI for explicit installation through Zotero's UI.
 
-    Returns the path to the installed .xpi file.
+    The command intentionally does not place the XPI in ``extensions/``. It
+    rotates the profile token and returns a staging path that the user can
+    select from Zotero's Add-ons dialog.
     """
     src = _plugin_source_dir()
     manifest = src / "manifest.json"
@@ -399,16 +420,16 @@ def install_plugin_xpi(profile_dir: Path) -> Path:
     if not manifest.is_file() or not bootstrap.is_file():
         raise FileNotFoundError(f"Plugin source files not found in {src}")
 
-    ext_dir = find_extensions_dir(profile_dir)
-    ext_dir.mkdir(parents=True, exist_ok=True)
+    build_dir = profile_dir / "cli-anything-zotero-build"
+    build_dir.mkdir(parents=True, exist_ok=True)
 
-    token = ensure_bridge_token(profile_dir)
+    token = rotate_bridge_token(profile_dir)
     bootstrap_text = bootstrap.read_text(encoding="utf-8")
     if BRIDGE_TOKEN_PLACEHOLDER not in bootstrap_text:
         raise RuntimeError("CLI Bridge token placeholder is missing from bootstrap.js")
     bootstrap_text = bootstrap_text.replace(BRIDGE_TOKEN_PLACEHOLDER, token)
 
-    xpi_path = ext_dir / f"{PLUGIN_ADDON_ID}.xpi"
+    xpi_path = build_dir / f"{PLUGIN_ADDON_ID}.xpi"
     with zipfile.ZipFile(xpi_path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.write(manifest, "manifest.json")
         zf.writestr("bootstrap.js", bootstrap_text)

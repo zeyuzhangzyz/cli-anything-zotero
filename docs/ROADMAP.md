@@ -1,22 +1,25 @@
 # Roadmap — cli-anything-zotero
 
 Last updated: 2026-08-12
-Current release: **v1.2.1** (CLI Bridge plugin **1.2.1**)
+Upstream base: **v1.2.1**; safe-fork RPC Bridge: **1.3.0**
 
-## Safe-fork hardening (in progress)
+## Safe-fork hardening (RPC migration complete; isolated E2E pending)
 
 - [x] Authenticate Bridge calls with a per-profile installation token.
 - [x] Remove the public arbitrary-JavaScript CLI command.
 - [x] Disable direct writes to `zotero.sqlite` in the CLI.
 - [x] Move deleted items to Zotero Trash; never erase them directly.
 - [x] Force collection deletion to retain all items.
-- [ ] Replace the eval transport with a versioned, allow-listed RPC protocol.
-- [ ] Add preflight backup and review artifacts before duplicate merge actions.
+- [x] Replace the dynamic-code transport with a versioned, allow-listed RPC protocol.
+- [x] Add request validation, mutation replay protection, token rotation, and
+  expiring plan/execute flows for trash, collection deletion, and merges.
+- [~] Add preflight backup and review artifacts before duplicate merge actions
+  (review plan complete; verified metadata + storage backup command pending).
 - [ ] Validate on an isolated Zotero profile before considering live installation.
 
 ## Positioning
 
-> Local **coding-agent runtime** for the Zotero desktop app (SQLite + Local API + Connector + JS Bridge).  
+> Local **coding-agent runtime** for the Zotero desktop app (SQLite + Local API + Connector + RPC Bridge).
 > Not a second zotero-mcp (chat/MCP product). Not a pure Web-API wrapper (pyzotero-cli).
 
 **Do** deepen: idempotent batch writes, observability, PDF attach, DOCX cite chain.  

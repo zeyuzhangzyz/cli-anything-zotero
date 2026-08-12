@@ -106,67 +106,6 @@ def find_duplicates(
     )
 
 
-def _preview_js(keep_key: str, merge_keys: list[str], library_id: int) -> str:
-    keys_json = json_dumps_js([keep_key, *merge_keys])
-    return (
-        "function summarize(item) { "
-        "  if (!item) return null; "
-        "  var tags = (item.getTags() || []).map(t => (t && (t.tag || t.name)) || String(t)); "
-        "  var cols = (item.getCollections() || []).map(id => { "
-        "    var c = Zotero.Collections.get(id); "
-        "    return c ? {id: c.id, key: c.key, name: c.name} : {id: id}; "
-        "  }); "
-        "  var attachments = (item.getAttachments() || []).map(id => { "
-        "    var a = Zotero.Items.get(id); "
-        "    if (!a) return {id: id}; "
-        "    return {key: a.key, title: a.getField('title'), contentType: a.attachmentContentType || '', "
-        "            filename: a.attachmentFilename || '', linkMode: a.attachmentLinkMode}; "
-        "  }); "
-        "  var notes = ((item.getNotes && item.getNotes()) || []).map(id => { "
-        "    var n = Zotero.Items.get(id); "
-        "    if (!n) return {id: id}; "
-        "    var title = ''; try { title = n.getNoteTitle ? n.getNoteTitle() : n.getField('title'); } catch (e) {} "
-        "    return {key: n.key, title: (title || '').substring(0, 80)}; "
-        "  }); "
-        "  return {key: item.key, title: item.getField('title'), DOI: item.getField('DOI') || '', "
-        "          date: item.getField('date') || '', itemType: item.itemType, "
-        "          tags: tags, collections: cols, attachments: attachments, notes: notes, "
-        "          nAttachments: attachments.length, nNotes: notes.length, nTags: tags.length, nCollections: cols.length}; "
-        "} "
-        f"var keys = {keys_json}; "
-        f"var keep = Zotero.Items.getByLibraryAndKey({library_id}, keys[0]); "
-        "if (!keep) { return {ok:false, error:'keep item not found', keep: keys[0]}; } "
-        "var keepSum = summarize(keep); "
-        "var others = []; var missing = []; "
-        "for (var i = 1; i < keys.length; i++) { "
-        f"  var it = Zotero.Items.getByLibraryAndKey({library_id}, keys[i]); "
-        "  if (!it) { missing.push(keys[i]); continue; } "
-        "  others.push(summarize(it)); "
-        "} "
-        "var keepTagSet = new Set(keepSum.tags || []); "
-        "var keepColSet = new Set((keepSum.collections || []).map(c => c.key || String(c.id))); "
-        "var tagsToAdd = []; var colsToAdd = []; var attachmentsToMove = 0; var notesToMove = 0; "
-        "for (var o of others) { "
-        "  attachmentsToMove += (o.nAttachments || 0); "
-        "  notesToMove += (o.nNotes || 0); "
-        "  for (var t of (o.tags || [])) { if (!keepTagSet.has(t)) { tagsToAdd.push(t); keepTagSet.add(t); } } "
-        "  for (var c of (o.collections || [])) { "
-        "    var ck = c.key || String(c.id); "
-        "    if (!keepColSet.has(ck)) { colsToAdd.push(c); keepColSet.add(ck); } "
-        "  } "
-        "} "
-        "return {ok:true, keep: keepSum, others: others, missing: missing, "
-        "        will: {move_attachments: attachmentsToMove, move_notes: notesToMove, "
-        "               add_tags: tagsToAdd, add_collections: colsToAdd, trash_items: others.map(o => o.key)}}; "
-    )
-
-
-def json_dumps_js(value: Any) -> str:
-    import json
-
-    return json.dumps(value, ensure_ascii=False)
-
-
 def _sqlite_summarize_item(runtime: Any, key: str, *, library_id: int) -> dict[str, Any] | None:
     """Build a merge-preview style summary from local SQLite (offline fallback)."""
     sqlite_path = runtime.environment.sqlite_path
@@ -304,7 +243,9 @@ def preview_merge(
 ) -> dict[str, Any]:
     """Return a detailed merge preview without modifying the library.
 
-    Prefers JS bridge; falls back to SQLite when bridge is unavailable and runtime is provided.
+    Prefers the authenticated RPC bridge; falls back to read-only SQLite when
+    the bridge is unavailable and runtime is provided. SQLite previews cannot
+    authorize execution because they do not carry a plugin-issued plan ID.
     """
     merge_keys = [k for k in merge_keys if k and k != keep_key]
     if not keep_key or not merge_keys:
@@ -319,22 +260,25 @@ def preview_merge(
     # Prefer live bridge preview
     bridge_error = None
     try:
-        if bridge is not None and hasattr(bridge, "execute_js"):
-            transport = bridge.execute_js(_preview_js(keep_key, merge_keys, library_id), wait_seconds=20)
+        if bridge is not None and hasattr(bridge, "plan_merge"):
+            transport = bridge.plan_merge(keep_key, merge_keys, library_id=library_id)
             if transport.get("ok"):
                 data = transport.get("data")
-                if isinstance(data, dict) and data.get("ok"):
-                    will = data.get("will") or {}
+                preview = data.get("preview") if isinstance(data, dict) else None
+                if isinstance(preview, dict):
+                    will = preview.get("will") or {}
                     return result_payload(
                         action="item_merge_preview",
                         ok=True,
                         status="dry_run",
                         code="DRY_RUN",
-                        keep=data.get("keep"),
-                        others=data.get("others") or [],
-                        missing=data.get("missing") or [],
+                        keep=preview.get("keep"),
+                        others=preview.get("others") or [],
+                        missing=preview.get("missing") or [],
                         will=will,
-                        preview_source="bridge",
+                        preview_source="rpc",
+                        plan_id=data.get("planId"),
+                        plan_expires_at=data.get("expiresAt"),
                         summary={
                             "trash_count": len(will.get("trash_items") or []),
                             "move_attachments": will.get("move_attachments") or 0,
@@ -350,7 +294,7 @@ def preview_merge(
                             f"{will.get('move_notes') or 0} note(s); "
                             f"add {len(will.get('add_tags') or [])} tag(s), "
                             f"{len(will.get('add_collections') or [])} collection(s). "
-                            "(preview via bridge) Re-run with --confirm to apply."
+                            "Use --confirm together with this plan_id to apply."
                         ),
                     )
                 bridge_error = (data or {}).get("error") if isinstance(data, dict) else "preview failed"
@@ -406,6 +350,7 @@ def merge_items(
     library_id: int = 1,
     dry_run: bool = True,
     runtime: Any | None = None,
+    plan_id: str | None = None,
 ) -> dict[str, Any]:
     merge_keys = [k for k in merge_keys if k and k != keep_key]
     if not keep_key or not merge_keys:
@@ -417,73 +362,35 @@ def merge_items(
             error="keep key and at least one other key are required",
         )
 
-    preview = preview_merge(bridge, keep_key, merge_keys, library_id=library_id, runtime=runtime)
     if dry_run:
+        preview = preview_merge(bridge, keep_key, merge_keys, library_id=library_id, runtime=runtime)
         # Keep action name stable for CLI consumers
         preview["action"] = "item_merge"
         preview["plan"] = {"keep": keep_key, "merge": merge_keys, "dry_run": True}
         preview["dry_run"] = True
         return preview
-    if not preview.get("ok"):
-        preview["action"] = "item_merge"
-        preview["dry_run"] = False
-        return preview
-    if preview.get("missing"):
+    if not plan_id:
         return result_payload(
             action="item_merge",
             ok=False,
             status="error",
-            code="ITEMS_MISSING",
-            error=f"Missing items: {preview.get('missing')}",
-            preview=preview,
+            code="PLAN_ID_REQUIRED",
+            error="A plugin-issued plan ID is required. Run the dry-run command first, review it, then pass --plan-id.",
             dry_run=False,
         )
-
-    results = []
-    for other in merge_keys:
-        js = (
-            f"var keep = Zotero.Items.getByLibraryAndKey({library_id}, '{keep_key}'); "
-            f"var other = Zotero.Items.getByLibraryAndKey({library_id}, '{other}'); "
-            f"if (!keep || !other) {{ return {{ok:false, error:'item not found', keep:'{keep_key}', other:'{other}'}}; }} "
-            # move child attachments/notes
-            "var childIDs = other.getAttachments().concat(other.getNotes ? other.getNotes() : []); "
-            "var moved = 0; "
-            "for (var cid of childIDs) { var child = Zotero.Items.get(cid); "
-            "  if (!child) continue; child.parentItemID = keep.id; await child.saveTx(); moved++; } "
-            # collections
-            "var cols = other.getCollections(); "
-            "for (var col of cols) { keep.addToCollection(col); } "
-            # tags
-            "var tags = other.getTags(); "
-            "for (var t of tags) { keep.addTag(t.tag || t); } "
-            "await keep.saveTx(); "
-            # trash other
-            "other.deleted = true; await other.saveTx(); "
-            "return {ok:true, keep: keep.key, other: other.key, moved_children: moved};"
-        )
-        transport = bridge.execute_js(js, wait_seconds=30)
-        data = transport.get("data") if transport.get("ok") else None
-        results.append(
-            {
-                "other": other,
-                "ok": bool(isinstance(data, dict) and data.get("ok")),
-                "result": data,
-                "error": None if transport.get("ok") else transport.get("error"),
-            }
-        )
-
-    succeeded = sum(1 for r in results if r["ok"])
-    ok = succeeded == len(results)
+    transport = bridge.execute_merge(plan_id)
+    data = transport.get("data") if transport.get("ok") else None
+    ok = bool(transport.get("ok") and isinstance(data, dict) and data.get("status") == "MERGED")
     return result_payload(
         action="item_merge",
         ok=ok,
-        status="success" if ok else ("partial_success" if succeeded else "error"),
-        code="MERGED" if ok else "MERGE_PARTIAL",
+        status="success" if ok else "error",
+        code="MERGED" if ok else (transport.get("code") or "MERGE_FAILED"),
         keep=keep_key,
         merge=merge_keys,
         dry_run=False,
-        preview_summary=preview.get("summary"),
-        results=results,
-        succeeded=succeeded,
-        failed=len(results) - succeeded,
+        plan_id=plan_id,
+        result=data,
+        error=None if ok else transport.get("error"),
+        rpc=transport.get("rpc"),
     )

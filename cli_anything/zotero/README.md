@@ -21,9 +21,10 @@ Local agent runtime for the **Zotero desktop app**:
 1. **SQLite** — offline inventory reads  
 2. **Local API** (`localhost:23119/api`) — search, CSL, export  
 3. **Connector** — official import / save session writes  
-4. **CLI Bridge plugin** — privileged JS (translators, find PDF, attach, arbitrary `js`)
+4. **CLI Bridge plugin** — authenticated allow-listed RPC (translators, find PDF, attach, plans)
 
-Do not treat experimental SQLite write flags as the primary write path; prefer connector + bridge while Zotero is running.
+SQLite is read-only. Use the Connector and RPC Bridge while Zotero is running;
+destructive or structural changes require a plugin-issued review plan.
 
 ## Develop
 

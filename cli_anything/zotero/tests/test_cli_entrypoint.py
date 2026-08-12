@@ -775,6 +775,9 @@ class CliEntrypointTests(unittest.TestCase):
 
         self.assertEqual(add.returncode, 0, msg=add.stdout + add.stderr)
         self.assertEqual(move.returncode, 0, msg=move.stdout + move.stderr)
-        bridge_bodies = [call["body"] for call in server["calls"] if call["path"] == "/cli-bridge/eval"]
-        self.assertTrue(any("REG12345" in body and "COLLBBBB" in body for body in bridge_bodies))
-        self.assertTrue(any("REG67890" in body and "COLLAAAA" in body and "COLLBBBB" in body for body in bridge_bodies))
+        requests = [call["rpc"] for call in server["calls"] if call["path"] == "/cli-bridge/rpc"]
+        self.assertTrue(any(request["op"] == "v1.collection.addItem" and request["params"]["itemKey"] == "REG12345"
+                            and request["params"]["collectionKey"] == "COLLBBBB" for request in requests))
+        self.assertTrue(any(request["op"] == "v1.collection.moveItem" and request["params"]["itemKey"] == "REG67890"
+                            and request["params"]["targetCollectionKey"] == "COLLAAAA"
+                            and request["params"]["fromCollectionKeys"] == ["COLLBBBB"] for request in requests))

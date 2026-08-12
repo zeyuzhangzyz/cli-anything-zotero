@@ -245,7 +245,7 @@ def current_runtime(ctx: click.Context) -> discovery.RuntimeContext:
 
 
 def current_bridge(ctx: click.Context) -> jsbridge.JSBridgeClient:
-    """Get a JS Bridge client bound to the runtime's discovered port."""
+    """Get a RPC Bridge client bound to the runtime's discovered port."""
     root = ctx.find_root()
     root.ensure_object(dict)
     cached = root.obj.get("bridge")
@@ -318,7 +318,7 @@ def emit(ctx: click.Context | None, data: Any, *, message: str = "") -> None:
 
 
 def emit_js(ctx: click.Context | None, result: dict, *, require_data: bool = False) -> int:
-    """Emit a JS bridge result. Outputs result['data'] if available, else the full dict.
+    """Emit a RPC bridge result. Outputs result['data'] if available, else the full dict.
 
     Returns exit code (0=ok, 1=error).
 
@@ -336,7 +336,7 @@ def emit_js(ctx: click.Context | None, result: dict, *, require_data: bool = Fal
             {
                 "ok": False,
                 "data": None,
-                "error": "JS bridge returned empty success (data is null)",
+                "error": "RPC bridge returned empty success (data is null)",
                 "code": "EMPTY_RESULT",
             },
         )
@@ -480,38 +480,13 @@ def app_ping(ctx: click.Context) -> int:
 @app.command("install-plugin")
 @click.pass_context
 def app_install_plugin(ctx: click.Context) -> int:
-    """Install the CLI Bridge plugin into Zotero.
-
-    Builds the .xpi and attempts programmatic installation via the JS bridge.
-    If that is not available, saves the .xpi and prints manual install instructions.
-    """
+    """Build the CLI Bridge XPI for explicit installation in Zotero."""
     runtime = current_runtime(ctx)
     profile_dir = runtime.environment.profile_dir
     if profile_dir is None:
         raise click.ClickException("Cannot resolve Zotero profile directory.")
     xpi_path = zotero_paths.install_plugin_xpi(profile_dir)
 
-    # Try programmatic install via JS bridge (works when bridge is already active)
-    if current_bridge(ctx).bridge_endpoint_active():
-        js = (
-            "var {AddonManager} = ChromeUtils.importESModule("
-            "'resource://gre/modules/AddonManager.sys.mjs'); "
-            f"var file = Zotero.File.pathToFile('{str(xpi_path).replace(chr(92), '/')}'); "
-            "var install = await AddonManager.getInstallForFile(file); "
-            "await install.install(); "
-            "return 'OK: ' + install.addon.id;"
-        )
-        result = current_bridge(ctx).execute_js(js, wait_seconds=10)
-        if result.get("ok") and result.get("data", "").startswith("OK"):
-            emit(ctx, {
-                "action": "install_plugin",
-                "method": "automatic",
-                "plugin_path": str(xpi_path),
-                "message": "Plugin installed. Restart Zotero so /cli-bridge/eval is active, then run: zotero-cli app plugin-status.",
-            })
-            return 0
-
-    # Fallback: save xpi and instruct user to install manually
     emit(ctx, {
         "action": "install_plugin",
         "method": "manual",
@@ -519,7 +494,7 @@ def app_install_plugin(ctx: click.Context) -> int:
         "message": (
             "Plugin .xpi created. Install manually in Zotero: "
             "Tools > Add-ons > gear icon > Install Add-on From File, "
-            f"then select: {xpi_path}. Restart Zotero so /cli-bridge/eval is active, "
+            f"then select: {xpi_path}. Restart Zotero so /cli-bridge/rpc is active, "
             "then run: zotero-cli app plugin-status."
         ),
     })
@@ -596,14 +571,14 @@ def app_plugin_status(ctx: click.Context) -> int:
     bundled_version = zotero_paths.bundled_plugin_version()
     update_available = bool(installed_version and bundled_version and installed_version != bundled_version)
     active = current_bridge(ctx).bridge_endpoint_active()
-    js_result = None
-    js_ok = False
-    js_error = None
+    rpc_result = None
+    rpc_ok = False
+    rpc_error = None
     if active:
-        result = current_bridge(ctx).execute_js_http_required("return {ok: true, value: 'cli-bridge-ok'};", wait_seconds=5)
-        js_ok = bool(result.get("ok") and isinstance(result.get("data"), dict) and result["data"].get("value") == "cli-bridge-ok")
-        js_result = result.get("data")
-        js_error = result.get("error")
+        result = current_bridge(ctx).system_info()
+        rpc_ok = bool(result.get("ok") and isinstance(result.get("data"), dict) and result["data"].get("protocol") == "cli-bridge-rpc")
+        rpc_result = result.get("data")
+        rpc_error = result.get("error")
     next_step = "CLI Bridge is ready."
     if not installed:
         next_step = "Run: zotero-cli app install-plugin, restart Zotero, then rerun this command."
@@ -611,8 +586,8 @@ def app_plugin_status(ctx: click.Context) -> int:
         next_step = "Run: zotero-cli app install-plugin, restart Zotero, then rerun this command."
     elif not active:
         next_step = "Restart Zotero. If the endpoint is still inactive, reinstall with: zotero-cli app install-plugin"
-    elif not js_ok:
-        next_step = "The endpoint responded, but eval did not return the expected value. Restart Zotero and rerun this command."
+    elif not rpc_ok:
+        next_step = "The endpoint responded, but the RPC handshake failed. Restart Zotero and rerun this command."
     emit(ctx, {
         "plugin": {
             "xpi_installed": installed,
@@ -622,11 +597,11 @@ def app_plugin_status(ctx: click.Context) -> int:
             "bundled_version": bundled_version,
             "update_available": update_available,
         },
-        "bridge": {"endpoint_active": active, "js_ok": js_ok, "js_result": js_result, "js_error": js_error},
+        "bridge": {"endpoint_active": active, "rpc_ok": rpc_ok, "rpc_result": rpc_result, "rpc_error": rpc_error},
         "plugin_installed": installed,
         "endpoint_active": active,
         "profile_dir": str(profile_dir) if profile_dir else None,
-        "ready": bool(installed and not update_available and active and js_ok),
+        "ready": bool(installed and not update_available and active and rpc_ok),
         "next_step": next_step,
     })
     return 0
@@ -806,7 +781,7 @@ def collection_create_command(
     if experimental_mode:
         raise click.ClickException("Direct zotero.sqlite writes are disabled in the safe build.")
     else:
-        # Prefer JS Bridge (works while Zotero is running)
+        # Prefer RPC Bridge (works while Zotero is running)
         result = current_bridge(ctx).create_collection(
             name, parent_key=parent_ref, library_id=session_mod.session_library_id(current_session()),
         )
@@ -832,7 +807,7 @@ def collection_find_pdfs_command(
     timeout_per_item: int,
     limit: int | None,
 ) -> int:
-    """Find available PDFs for items missing PDFs (per-item, via JS bridge).
+    """Find available PDFs for items missing PDFs (per-item, via RPC bridge).
 
     Processes one item at a time so large collections do not hit a single
     long-lived bridge timeout. For OA cascade beyond Zotero, use
@@ -907,7 +882,7 @@ def collection_fetch_pdfs_command(
 @click.argument("collection_key")
 @click.pass_context
 def collection_stats_command(ctx: click.Context, collection_key: str) -> int:
-    """Get statistics for a Zotero collection (via JS bridge)."""
+    """Get statistics for a Zotero collection (via RPC bridge)."""
     result = current_bridge(ctx).collection_stats(collection_key)
     return emit_js(ctx, result)
 
@@ -924,12 +899,26 @@ def collection_remove_item_command(ctx: click.Context, collection_key: str, item
 
 @collection.command("delete")
 @click.argument("collection_key")
-@click.option("--confirm", is_flag=True, required=True, help="Required to confirm deletion.")
+@click.option("--confirm", is_flag=True, help="Execute a previously reviewed plan.")
+@click.option("--plan-id", default=None, help="Plan ID returned by the preview call.")
 @click.pass_context
-def collection_delete_command(ctx: click.Context, collection_key: str, confirm: bool) -> int:
-    """Delete a collection without deleting its items. Requires --confirm."""
-    result = current_bridge(ctx).delete_collection(collection_key, delete_items=False)
-    return emit_js(ctx, result)
+def collection_delete_command(ctx: click.Context, collection_key: str, confirm: bool, plan_id: str | None) -> int:
+    """Plan or execute moving a collection to Trash while retaining every item."""
+    bridge = current_bridge(ctx)
+    if not confirm:
+        result = bridge.plan_collection_delete(collection_key)
+        return emit_js(ctx, result)
+    if not plan_id:
+        raise click.ClickException("--confirm requires --plan-id from a reviewed preview.")
+    from cli_anything.zotero.core import audit as audit_mod
+    audit_mod.log_event("collection_delete_execute", status="intent", collection=collection_key, plan_id=plan_id)
+    result = bridge.execute_collection_delete(plan_id)
+    payload = {"action": "collection_trash", "ok": bool(result.get("ok")), "status": "success" if result.get("ok") else "error",
+               "code": "TRASHED" if result.get("ok") else result.get("code"), "collection": collection_key,
+               "plan_id": plan_id, "result": result.get("data"), "error": result.get("error"), "rpc": result.get("rpc")}
+    audit_mod.log_payload(payload)
+    emit(ctx, payload)
+    return 0 if payload["ok"] else 1
 
 
 @collection.command("rename")
@@ -938,7 +927,7 @@ def collection_delete_command(ctx: click.Context, collection_key: str, confirm: 
 @click.option("--parent", "parent_key", help="Move under this parent collection key.")
 @click.pass_context
 def collection_rename_command(ctx: click.Context, collection_key: str, name: str | None, parent_key: str | None) -> int:
-    """Rename or move a collection (via JS bridge)."""
+    """Rename or move a collection (via RPC bridge)."""
     result = current_bridge(ctx).update_collection(collection_key, name=name, parent_key=parent_key)
     return emit_js(ctx, result)
 
@@ -946,7 +935,7 @@ def collection_rename_command(ctx: click.Context, collection_key: str, name: str
 @cli.command("sync")
 @click.pass_context
 def sync_command(ctx: click.Context) -> int:
-    """Trigger a Zotero sync operation (via JS bridge)."""
+    """Trigger a Zotero sync operation (via RPC bridge)."""
     result = current_bridge(ctx).trigger_sync()
     return emit_js(ctx, result)
 
@@ -1046,7 +1035,7 @@ def item_file_command(ctx: click.Context, ref: str | None) -> int:
 @click.argument("pdf_path", type=click.Path(exists=True))
 @click.pass_context
 def item_attach_command(ctx: click.Context, item_key: str, pdf_path: str) -> int:
-    """Attach a local PDF file to an existing Zotero item (via JS bridge)."""
+    """Attach a local PDF file to an existing Zotero item (via RPC bridge)."""
     from cli_anything.zotero.core.results import exit_code_for, result_payload
 
     transport = current_bridge(ctx).attach_pdf(item_key, pdf_path)
@@ -1071,7 +1060,7 @@ def item_attach_command(ctx: click.Context, item_key: str, pdf_path: str) -> int
 @click.option("--timeout", default=30, help="Seconds to wait for PDF download (default: 30).")
 @click.pass_context
 def item_find_pdf_command(ctx: click.Context, item_key: str, timeout: int) -> int:
-    """Trigger Zotero's 'Find Available PDF' for a single item (via JS bridge)."""
+    """Trigger Zotero's 'Find Available PDF' for a single item (via RPC bridge)."""
     from cli_anything.zotero.core.results import exit_code_for, result_payload
 
     transport = current_bridge(ctx).find_pdf(item_key, timeout=timeout)
@@ -1199,7 +1188,7 @@ def item_build_index_command(ctx: click.Context) -> int:
 @click.option("--field", "fields", multiple=True, help="Field to update as key=value. Repeatable.")
 @click.pass_context
 def item_update_command(ctx: click.Context, item_key: str, fields: tuple[str, ...]) -> int:
-    """Update metadata fields on an existing Zotero item (via JS bridge)."""
+    """Update metadata fields on an existing Zotero item (via RPC bridge)."""
     fields_dict: dict[str, str] = {}
     for f in fields:
         if "=" not in f:
@@ -1218,7 +1207,7 @@ def item_update_command(ctx: click.Context, item_key: str, fields: tuple[str, ..
 @click.option("--remove", "remove_tags", multiple=True, help="Tag to remove. Repeatable.")
 @click.pass_context
 def item_tag_command(ctx: click.Context, item_key: str, add_tags: tuple[str, ...], remove_tags: tuple[str, ...]) -> int:
-    """Add or remove tags on an existing Zotero item (via JS bridge)."""
+    """Add or remove tags on an existing Zotero item (via RPC bridge)."""
     if not add_tags and not remove_tags:
         raise click.ClickException("At least one --add or --remove tag is required.")
     result = current_bridge(ctx).manage_tags(item_key, list(add_tags), list(remove_tags))
@@ -1380,7 +1369,7 @@ def item_move_to_collection_command(
 @click.option("--limit", default=10, show_default=True, type=int, help="Maximum number of results.")
 @click.pass_context
 def item_search_fulltext_command(ctx: click.Context, query: str, limit: int) -> int:
-    """Search full-text content of PDFs in the Zotero library (via JS bridge)."""
+    """Search full-text content of PDFs in the Zotero library (via RPC bridge)."""
     result = current_bridge(ctx).search_fulltext(query, limit=limit)
     return emit_js(ctx, result)
 
@@ -1389,7 +1378,7 @@ def item_search_fulltext_command(ctx: click.Context, query: str, limit: int) -> 
 @click.argument("item_key")
 @click.pass_context
 def item_annotations_command(ctx: click.Context, item_key: str) -> int:
-    """View annotations and highlights for a Zotero item (via JS bridge)."""
+    """View annotations and highlights for a Zotero item (via RPC bridge)."""
     result = current_bridge(ctx).get_annotations(item_key)
     return emit_js(ctx, result)
 
@@ -1433,17 +1422,25 @@ def item_metrics_command(ctx: click.Context, ref: str, is_pmid: bool) -> int:
 
 @item.command("delete")
 @click.argument("item_key")
-@click.option("--confirm", is_flag=True, help="Confirm deletion. Required to prevent accidental deletions.")
+@click.option("--confirm", is_flag=True, help="Execute a previously reviewed trash plan.")
+@click.option("--plan-id", default=None, help="Plan ID returned by the preview call.")
 @click.pass_context
-def item_delete_command(ctx: click.Context, item_key: str, confirm: bool) -> int:
-    """Move a Zotero item to the trash (via JS bridge)."""
+def item_delete_command(ctx: click.Context, item_key: str, confirm: bool, plan_id: str | None) -> int:
+    """Plan or execute moving a Zotero item to the recoverable Trash."""
+    bridge = current_bridge(ctx)
     if not confirm:
-        raise click.ClickException(
-            f"Moving item '{item_key}' to the Zotero trash requires confirmation. "
-            "Pass --confirm to proceed; the item remains restorable."
-        )
-    result = current_bridge(ctx).delete_item(item_key)
-    return emit_js(ctx, result)
+        return emit_js(ctx, bridge.plan_item_trash(item_key))
+    if not plan_id:
+        raise click.ClickException("--confirm requires --plan-id from a reviewed preview.")
+    from cli_anything.zotero.core import audit as audit_mod
+    audit_mod.log_event("item_trash_execute", status="intent", key=item_key, plan_id=plan_id)
+    result = bridge.execute_item_trash(plan_id)
+    payload = {"action": "item_trash", "ok": bool(result.get("ok")), "status": "success" if result.get("ok") else "error",
+               "code": "TRASHED" if result.get("ok") else result.get("code"), "key": item_key,
+               "plan_id": plan_id, "result": result.get("data"), "error": result.get("error"), "rpc": result.get("rpc")}
+    audit_mod.log_payload(payload)
+    emit(ctx, payload)
+    return 0 if payload["ok"] else 1
 
 
 @item.command("duplicates")
@@ -1493,11 +1490,24 @@ def item_duplicates_command(ctx: click.Context, by: str, limit: int) -> int:
 @click.argument("keep_key")
 @click.argument("merge_keys", nargs=-1, required=True)
 @click.option("--dry-run/--confirm", default=True, show_default=True, help="Default dry-run; pass --confirm to apply.")
+@click.option("--plan-id", default=None, help="Plan ID returned by the reviewed dry-run.")
 @click.pass_context
-def item_merge_command(ctx: click.Context, keep_key: str, merge_keys: tuple[str, ...], dry_run: bool) -> int:
+def item_merge_command(ctx: click.Context, keep_key: str, merge_keys: tuple[str, ...], dry_run: bool, plan_id: str | None) -> int:
     """Merge items into keep_key (move children, union tags/collections, trash others)."""
     from cli_anything.zotero.core import hygiene
     from cli_anything.zotero.core.results import exit_code_for
+
+    if not dry_run:
+        if not plan_id:
+            raise click.ClickException("--confirm requires --plan-id from a reviewed dry-run.")
+        from cli_anything.zotero.core import audit as audit_mod
+        audit_mod.log_event(
+            "item_merge_execute",
+            status="intent",
+            keep=keep_key,
+            merge=list(merge_keys),
+            plan_id=plan_id,
+        )
 
     payload = hygiene.merge_items(
         current_bridge(ctx),
@@ -1506,6 +1516,7 @@ def item_merge_command(ctx: click.Context, keep_key: str, merge_keys: tuple[str,
         library_id=session_mod.session_library_id(current_session()),
         dry_run=dry_run,
         runtime=current_runtime(ctx),
+        plan_id=plan_id,
     )
     emit(ctx, payload)
     return exit_code_for(payload)
@@ -2225,7 +2236,7 @@ def import_doi_command(
 
     Strategy:
       1) optional library DOI dedupe / if-exists policy
-      2) Zotero built-in DOI translator (JS bridge)
+      2) Zotero built-in DOI translator (RPC bridge)
       3) Crossref BibTeX → connector import fallback
 
     Agent-recommended path when translator network is flaky.
@@ -2265,7 +2276,7 @@ def import_doi_command(
 @click.option("--tag", "tags", multiple=True, help="Tag to apply after import. Repeatable.")
 @click.pass_context
 def import_pmid_command(ctx: click.Context, pmid: str, collection_key: str | None, tags: tuple[str, ...]) -> int:
-    """Import an item by PMID using Zotero's built-in translator (via JS bridge)."""
+    """Import an item by PMID using Zotero's built-in translator (via RPC bridge)."""
     result = current_bridge(ctx).import_from_pmid(pmid, collection_key=collection_key, tags=list(tags) if tags else None)
     return emit_js(ctx, result, require_data=True)
 

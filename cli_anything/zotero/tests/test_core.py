@@ -135,10 +135,10 @@ class PathDiscoveryTests(unittest.TestCase):
                 manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
 
             zotero_app = manifest["applications"]["zotero"]
-            self.assertEqual(manifest["version"], "1.2.1")
-            self.assertEqual(zotero_paths.installed_plugin_version(env["profile_dir"]), "1.2.1")
-            self.assertEqual(zotero_paths.bundled_plugin_version(), "1.2.1")
-            self.assertFalse(zotero_paths.plugin_update_available(env["profile_dir"]))
+            self.assertEqual(manifest["version"], "1.3.0")
+            self.assertIsNone(zotero_paths.installed_plugin_version(env["profile_dir"]))
+            self.assertEqual(zotero_paths.bundled_plugin_version(), "1.3.0")
+            self.assertFalse(zotero_paths.plugin_installed(env["profile_dir"]))
             self.assertEqual(zotero_app["strict_min_version"], "6.999")
             self.assertEqual(zotero_app["strict_max_version"], "9.0.*")
 
@@ -149,9 +149,16 @@ class PathDiscoveryTests(unittest.TestCase):
                 bootstrap = zf.read("bootstrap.js").decode("utf-8")
             self.assertNotIn(zotero_paths.BRIDGE_TOKEN_PLACEHOLDER, bootstrap)
             self.assertIn(token, bootstrap)
+            self.assertIn('/cli-bridge/rpc', bootstrap)
+            self.assertNotIn('/cli-bridge/eval', bootstrap)
+
+            second_path = zotero_paths.install_plugin_xpi(env["profile_dir"])
+            second_token = zotero_paths.load_bridge_token(env["profile_dir"])
+            self.assertEqual(second_path, xpi_path)
+            self.assertNotEqual(second_token, token)
 
             self.assertTrue(zotero_paths.uninstall_plugin(env["profile_dir"]))
-            self.assertFalse(xpi_path.exists())
+            self.assertTrue(xpi_path.exists())
             self.assertIsNone(zotero_paths.load_bridge_token(env["profile_dir"]))
 
     def test_find_executable_returns_none_when_unresolved(self):
@@ -165,27 +172,36 @@ class JSBridgeSecurityTests(unittest.TestCase):
     def test_client_sends_per_install_token(self):
         with fake_zotero_http_server() as server:
             client = jsbridge.JSBridgeClient(port=server["port"], token="test-secret")
-            result = client.execute_js("return 'ok';")
+            result = client.system_info()
 
         self.assertTrue(result["ok"])
-        bridge_call = next(call for call in server["calls"] if call["path"] == "/cli-bridge/eval")
+        bridge_call = next(call for call in server["calls"] if call["path"] == "/cli-bridge/rpc")
         self.assertEqual(bridge_call["bridge_token"], "test-secret")
+        self.assertEqual(bridge_call["rpc"]["op"], "v1.system.ping")
+        self.assertEqual(bridge_call["rpc"]["params"], {})
 
-    def test_delete_item_moves_to_trash_instead_of_erasing(self):
+    def test_item_trash_requires_plan_then_execute(self):
         client = jsbridge.JSBridgeClient(token="test-secret")
-        with mock.patch.object(client, "execute_js", return_value={"ok": True, "data": "TRASHED"}) as execute:
-            client.delete_item("ITEMKEY1")
+        with mock.patch.object(client, "rpc", return_value={"ok": True, "data": {"planId": "P1"}}) as rpc:
+            client.plan_item_trash("ITEMKEY1")
+            client.execute_item_trash("P1", request_id="request-1234")
+        self.assertEqual(rpc.call_args_list[0].args[0], "v1.item.trash.plan")
+        self.assertEqual(rpc.call_args_list[1].args[0], "v1.item.trash.execute")
+        self.assertEqual(rpc.call_args_list[1].kwargs["request_id"], "request-1234")
 
-        code = execute.call_args.args[0]
-        self.assertIn("item.deleted = true", code)
-        self.assertNotIn("eraseTx", code)
-
-    def test_collection_delete_refuses_item_deletion(self):
+    def test_collection_delete_is_plan_scoped(self):
         client = jsbridge.JSBridgeClient(token="test-secret")
-        result = client.delete_collection("COLLKEY1", delete_items=True)
+        with mock.patch.object(client, "rpc", return_value={"ok": True, "data": {"planId": "P2"}}) as rpc:
+            client.plan_collection_delete("COLLKEY1")
+        self.assertEqual(rpc.call_args.args[0], "v1.collection.delete.plan")
+        self.assertNotIn("deleteItems", rpc.call_args.args[1])
 
-        self.assertFalse(result["ok"])
-        self.assertIn("disabled", result["error"])
+    def test_production_bridge_has_no_dynamic_program_endpoint(self):
+        bootstrap = (Path(jsbridge.__file__).resolve().parent.parent / "plugin" / "zotero-cli-bridge" / "bootstrap.js").read_text(encoding="utf-8")
+        self.assertNotIn('/cli-bridge/eval', bootstrap)
+        self.assertNotRegex(bootstrap, r"\beval\s*\(")
+        self.assertNotRegex(bootstrap, r"new\s+Function")
+        self.assertIn('RPC_OPS', bootstrap)
 
 
 class DocxCitationInspectionTests(unittest.TestCase):
@@ -589,14 +605,14 @@ class DocxCitationInspectionTests(unittest.TestCase):
             port = 23119
 
             def __init__(self, output_path):
-                self.code = ""
+                self.rpc_params = None
                 self.output_path = output_path
 
             def bridge_endpoint_active(self):
                 return True
 
-            def execute_js_http_required(self, code, *, wait_seconds=3):
-                self.code = code
+            def docx_convert(self, **params):
+                self.rpc_params = params
                 write_docx_with_zotero_bookmark_fields(self.output_path, citation_count=2, bibliography_count=1)
                 return {
                     "ok": True,
@@ -640,13 +656,10 @@ class DocxCitationInspectionTests(unittest.TestCase):
         self.assertFalse(payload["saved"])
         self.assertEqual(payload["bibliography"], "auto")
         self.assertEqual(payload["bridge"]["field_count"], 2)
-        self.assertIn("convertPlaceholdersToFields", bridge.code)
-        self.assertIn('"fieldType": "Bookmark"', bridge.code)
-        self.assertIn('"bibliography": {"mode": "auto"', bridge.code)
-        self.assertIn('"itemID": 1', bridge.code)
-        self.assertIn('"itemID": 5', bridge.code)
-        self.assertIn("currentDoc = false", bridge.code)
-        self.assertIn("currentCommandPromise = Promise.resolve()", bridge.code)
+        self.assertEqual(bridge.rpc_params["field_type"], "Bookmark")
+        self.assertEqual(bridge.rpc_params["bibliography"], "auto")
+        item_ids = [entry["citation"]["citationItems"][0]["id"] for entry in bridge.rpc_params["placeholders"]]
+        self.assertEqual(item_ids, [1, 5])
 
     def test_zoterify_document_writes_debug_artifacts_only_when_requested(self):
         class RecordingBridge:
@@ -658,7 +671,7 @@ class DocxCitationInspectionTests(unittest.TestCase):
             def bridge_endpoint_active(self):
                 return True
 
-            def execute_js_http_required(self, code, *, wait_seconds=3):
+            def docx_convert(self, **params):
                 write_docx_with_zotero_bookmark_fields(self.output_path, citation_count=1, bibliography_count=1)
                 return {
                     "ok": True,
@@ -714,7 +727,7 @@ class DocxCitationInspectionTests(unittest.TestCase):
             def bridge_endpoint_active(self):
                 return True
 
-            def execute_js_http_required(self, code, *, wait_seconds=3):
+            def docx_convert(self, **params):
                 self.calls += 1
                 if self.calls == 1:
                     return {
@@ -787,7 +800,7 @@ class DocxCitationInspectionTests(unittest.TestCase):
                 self.active_calls += 1
                 return self.active_calls >= 2
 
-            def execute_js_http_required(self, code, *, wait_seconds=3):
+            def docx_convert(self, **params):
                 write_docx_with_zotero_bookmark_fields(self.output_path, citation_count=1, bibliography_count=1)
                 return {
                     "ok": True,
@@ -932,22 +945,15 @@ class SQLiteInspectionTests(unittest.TestCase):
         self.assertEqual(notes[0]["noteText"], "Example note")
 
     def test_experimental_sqlite_write_helpers(self):
-        created = zotero_sqlite.create_collection_record(self.env["sqlite_path"], name="Created Here", library_id=1, parent_collection_id=1)
-        self.assertEqual(created["collectionName"], "Created Here")
-        self.assertTrue(Path(created["backupPath"]).exists())
-
-        added = zotero_sqlite.add_item_to_collection_record(self.env["sqlite_path"], item_id=1, collection_id=2)
-        self.assertTrue(Path(added["backupPath"]).exists())
-
-        moved = zotero_sqlite.move_item_between_collections_record(
-            self.env["sqlite_path"],
-            item_id=4,
-            target_collection_id=1,
-            source_collection_ids=[2],
-        )
-        self.assertTrue(Path(moved["backupPath"]).exists())
+        for operation in (
+            lambda: zotero_sqlite.create_collection_record(self.env["sqlite_path"], name="Created Here", library_id=1, parent_collection_id=1),
+            lambda: zotero_sqlite.add_item_to_collection_record(self.env["sqlite_path"], item_id=1, collection_id=2),
+            lambda: zotero_sqlite.move_item_between_collections_record(self.env["sqlite_path"], item_id=4, target_collection_id=1, source_collection_ids=[2]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Direct zotero.sqlite writes are disabled"):
+                operation()
         memberships = zotero_sqlite.fetch_item_collections(self.env["sqlite_path"], 4)
-        self.assertEqual([membership["collectionID"] for membership in memberships], [1])
+        self.assertEqual([membership["collectionID"] for membership in memberships], [2, 1])
 
 
 class SessionTests(unittest.TestCase):
@@ -1630,46 +1636,33 @@ class ImportCoreTests(unittest.TestCase):
     def test_merge_dry_run_preview(self):
         from cli_anything.zotero.core import hygiene
 
-        seen = {"code": ""}
+        seen = {"args": None}
 
         class FakeBridge:
-            def execute_js(self, code, **kwargs):
-                # dry-run uses preview JS, not trash JS
-                seen["code"] = code
+            def plan_merge(self, keep_key, merge_keys, **kwargs):
+                seen["args"] = (keep_key, merge_keys, kwargs)
                 return {
                     "ok": True,
                     "data": {
-                        "ok": True,
-                        "keep": {"key": "KEEPKEY1", "title": "Keep", "tags": ["a"], "attachments": [], "notes": [], "collections": []},
-                        "others": [
-                            {
-                                "key": "OTHERKEY",
-                                "title": "Other",
-                                "tags": ["b"],
-                                "nAttachments": 1,
-                                "nNotes": 0,
-                                "attachments": [{"key": "ATT1", "title": "pdf"}],
-                                "notes": [],
-                                "collections": [{"key": "C1", "name": "Col"}],
-                            }
-                        ],
-                        "missing": [],
-                        "will": {
-                            "move_attachments": 1,
-                            "move_notes": 0,
-                            "add_tags": ["b"],
-                            "add_collections": [{"key": "C1", "name": "Col"}],
-                            "trash_items": ["OTHERKEY"],
+                        "planId": "PLAN-MERGE-1234",
+                        "expiresAt": "2099-01-01T00:00:00Z",
+                        "preview": {
+                            "keep": {"key": "KEEPKEY1", "title": "Keep", "tags": ["a"], "attachments": [], "notes": [], "collections": []},
+                            "others": [{"key": "OTHERKEY", "title": "Other", "tags": ["b"], "nAttachments": 1, "nNotes": 0,
+                                        "attachments": [{"key": "ATT1", "title": "pdf"}], "notes": [], "collections": [{"key": "C1", "name": "Col"}]}],
+                            "missing": [],
+                            "will": {"move_attachments": 1, "move_notes": 0, "add_tags": ["b"],
+                                     "add_collections": [{"key": "C1", "name": "Col"}], "trash_items": ["OTHERKEY"]},
                         },
                     },
                     "error": None,
                 }
 
         payload = hygiene.merge_items(FakeBridge(), "KEEPKEY1", ["OTHERKEY"], dry_run=True)
-        self.assertIn("summarize", seen["code"])
-        self.assertNotIn("deleted = true", seen["code"])
+        self.assertEqual(seen["args"][0:2], ("KEEPKEY1", ["OTHERKEY"]))
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["status"], "dry_run")
+        self.assertEqual(payload["plan_id"], "PLAN-MERGE-1234")
         self.assertEqual(payload["summary"]["move_attachments"], 1)
         self.assertIn("b", payload["summary"]["add_tags"])
 
@@ -1690,7 +1683,7 @@ class ImportCoreTests(unittest.TestCase):
         from cli_anything.zotero.core import hygiene
 
         class DeadBridge:
-            def execute_js(self, *args, **kwargs):
+            def plan_merge(self, *args, **kwargs):
                 return {"ok": False, "data": None, "error": "bridge down"}
 
         with mock.patch(
@@ -1846,18 +1839,16 @@ class WorkflowCoreTests(unittest.TestCase):
         self.assertEqual(note["noteText"], "Example note")
 
     def test_note_add_builds_child_note_payload(self):
-        js_response = {"ok": True, "data": {"key": "NEWNOTE1", "itemID": 9999, "title": "Sample Title"}}
-        with mock.patch.object(jsbridge.JSBridgeClient, "execute_js", return_value=js_response) as exec_js:
+        rpc_response = {"ok": True, "data": {"key": "NEWNOTE1", "itemID": 9999, "title": "Sample Title"}}
+        with mock.patch.object(jsbridge.JSBridgeClient, "add_note", return_value=rpc_response) as add_note:
             payload = notes_mod.add_note(
                 self.runtime,
                 "REG12345",
                 text="# Heading\n\nA **bold** note",
                 fmt="markdown",
             )
-        exec_js.assert_called_once()
-        js_code = exec_js.call_args.args[0]
-        self.assertIn("setNote(", js_code)
-        self.assertIn("<h1>", js_code)
+        add_note.assert_called_once()
+        self.assertIn("<h1>", add_note.call_args.args[1])
         self.assertEqual(payload["parentItemKey"], "REG12345")
         self.assertEqual(payload["key"], "NEWNOTE1")
         self.assertEqual(payload["action"], "note_add")
@@ -1889,25 +1880,19 @@ class WorkflowCoreTests(unittest.TestCase):
         create_response.assert_called_once()
         self.assertEqual(payload["answer"], "Analysis")
 
-    def test_experimental_commands_require_closed_zotero_and_update_db_copy(self):
+    def test_experimental_sqlite_commands_are_disabled_even_when_zotero_is_closed(self):
         with mock.patch.object(self.runtime, "connector_available", True):
             with self.assertRaises(RuntimeError):
                 experimental.create_collection(self.runtime, "Blocked")
 
         with mock.patch.object(self.runtime, "connector_available", False):
-            created = experimental.create_collection(self.runtime, "Created")
-            self.assertEqual(created["action"], "collection_create")
-
-            added = experimental.add_item_to_collection(self.runtime, "REG12345", "COLLBBBB")
-            self.assertEqual(added["action"], "item_add_to_collection")
-
-            moved = experimental.move_item_to_collection(
-                self.runtime,
-                "REG67890",
-                "COLLAAAA",
-                from_refs=["COLLBBBB"],
-            )
-        self.assertEqual(moved["action"], "item_move_to_collection")
+            for operation in (
+                lambda: experimental.create_collection(self.runtime, "Created"),
+                lambda: experimental.add_item_to_collection(self.runtime, "REG12345", "COLLBBBB"),
+                lambda: experimental.move_item_to_collection(self.runtime, "REG67890", "COLLAAAA", from_refs=["COLLBBBB"]),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Direct zotero.sqlite writes are disabled"):
+                    operation()
 
     def test_rendering_uses_group_library_local_api_scope(self):
         with mock.patch.object(self.runtime, "local_api_available", True):

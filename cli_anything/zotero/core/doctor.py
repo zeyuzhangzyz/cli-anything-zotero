@@ -22,25 +22,23 @@ def run_doctor(runtime: RuntimeContext, bridge: JSBridgeClient) -> dict[str, Any
     )
     active = bridge.bridge_endpoint_active()
 
-    js_ok = False
-    js_error = None
-    js_result = None
-    zotero_js_version = None
+    rpc_ok = False
+    rpc_error = None
+    rpc_result = None
+    zotero_rpc_version = None
     if active:
-        result = bridge.execute_js_http_required(
-            "return {ok: true, value: 'cli-bridge-ok', version: Zotero.version};",
-            wait_seconds=5,
-        )
+        result = bridge.system_info()
         data = result.get("data")
-        js_ok = bool(
+        rpc_ok = bool(
             result.get("ok")
             and isinstance(data, dict)
-            and data.get("value") == "cli-bridge-ok"
+            and data.get("protocol") == "cli-bridge-rpc"
+            and data.get("apiVersion") == 1
         )
-        js_result = data
-        js_error = result.get("error")
+        rpc_result = data
+        rpc_error = result.get("error")
         if isinstance(data, dict):
-            zotero_js_version = data.get("version")
+            zotero_rpc_version = data.get("zoteroVersion")
 
     checks = {
         "package": {
@@ -76,12 +74,12 @@ def run_doctor(runtime: RuntimeContext, bridge: JSBridgeClient) -> dict[str, Any
             "update_available": update_available,
         },
         "bridge": {
-            "ok": bool(active and js_ok),
+            "ok": bool(active and rpc_ok),
             "endpoint_active": active,
-            "js_ok": js_ok,
-            "js_error": js_error,
-            "js_result": js_result,
-            "zotero_js_version": zotero_js_version,
+            "rpc_ok": rpc_ok,
+            "rpc_error": rpc_error,
+            "rpc_result": rpc_result,
+            "zotero_rpc_version": zotero_rpc_version,
         },
     }
 
@@ -101,10 +99,10 @@ def run_doctor(runtime: RuntimeContext, bridge: JSBridgeClient) -> dict[str, Any
             "zotero-cli app install-plugin, then restart Zotero."
         )
     elif not active:
-        next_steps.append("Restart Zotero so /cli-bridge/eval is registered.")
-    elif not js_ok:
+        next_steps.append("Restart Zotero so /cli-bridge/rpc is registered.")
+    elif not rpc_ok:
         next_steps.append(
-            "Bridge endpoint is up but eval failed; reinstall plugin and restart Zotero."
+            "Bridge endpoint is up but the RPC handshake failed; reinstall the plugin and restart Zotero."
         )
 
     ready = all(bool(c.get("ok")) for c in checks.values())

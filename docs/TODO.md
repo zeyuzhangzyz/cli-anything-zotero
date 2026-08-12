@@ -13,8 +13,12 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done
 - [x] Remove public arbitrary-JS CLI command
 - [x] Disable direct-SQLite CLI mutations
 - [x] Make item deletion recoverable through Zotero Trash
-- [ ] Replace eval transport with allow-listed RPC
+- [x] Replace dynamic-code transport with versioned, allow-listed RPC
+- [x] Require expiring plan IDs for trash, collection deletion, and merge
+- [x] Add request schema validation, mutation replay protection, and token rotation
+- [x] Add Node protocol tests for auth, origin, unknown op/fields, and replay
 - [ ] Isolated-profile smoke test; no live-library mutation before user approval
+- [ ] Add verified metadata + attachment-storage backup command before live merge
 
 - [x] merge preview SQLite fallback
 - [x] audit log (`audit path` / `audit tail`)

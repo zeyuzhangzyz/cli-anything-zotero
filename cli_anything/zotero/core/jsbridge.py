@@ -1,605 +1,369 @@
-"""Zotero JavaScript execution bridge.
+"""Authenticated, versioned RPC client for the Zotero CLI Bridge plugin.
 
-Two transport modes (auto-selected):
-1. HTTP mode (preferred): POST to /cli-bridge/eval on Zotero's HTTP server.
-   Zero UI, instant response, returns structured data.
-   The endpoint is registered automatically by the CLI Bridge Zotero plugin.
-
-2. AppleScript mode (deprecated, macOS-only fallback): GUI automation of
-   Zotero's "Run JavaScript" dialog. Used only when the plugin is not
-   installed and the platform is macOS.
-
-Requirements: Zotero 7+ running with the CLI Bridge plugin installed.
-              Install via: zotero-cli app install-plugin
-
-Usage::
-
-    # Preferred: explicit port from runtime discovery
-    bridge = JSBridgeClient(port=runtime.environment.port)
-    bridge.search_fulltext("NAFLD", library_id=1)
-
-    # Backward-compatible: uses default port 23119
-    from cli_anything.zotero.core.jsbridge import execute_js
-    execute_js("return Zotero.version")
+The bridge accepts a fixed operation name and JSON parameters. No client input
+is interpreted as JavaScript. Privileged operations are implemented in the
+plugin's static dispatch table.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import subprocess
-import sys
-import tempfile
 import urllib.error
 import urllib.request
-import warnings
+import uuid
 from typing import Any
 
+
 _DEFAULT_PORT = 23119
-_RESULT_FILE = os.path.join(tempfile.gettempdir(), "zotero-cli-result.json")
-
-_LOCALE = os.environ.get("ZOTERO_LOCALE", "en")
-
-_MENU_PATHS = {
-    "en": 'click menu item "Run JavaScript" of menu "Developer" of menu item "Developer" of menu "Tools" of menu bar 1',
-    "zh": 'click menu item "Run JavaScript" of menu "开发者" of menu item "开发者" of menu "工具" of menu bar 1',
-}
-
-# ── Private transport helpers ────────────────────────────────────────
-
-def _check_applescript_platform() -> None:
-    if sys.platform != "darwin":
-        raise RuntimeError(
-            "AppleScript is not available on this platform. "
-            "Install the CLI Bridge plugin: zotero-cli app install-plugin"
-        )
+_API_VERSION = 1
 
 
 def _bridge_url(port: int) -> str:
-    return f"http://localhost:{port}/cli-bridge/eval"
+    return f"http://localhost:{port}/cli-bridge/rpc"
 
 
 def _auth_headers(token: str | None) -> dict[str, str]:
-    headers = {"Content-Type": "text/plain"}
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["X-Zotero-CLI-Token"] = token
     return headers
 
 
-def _bridge_endpoint_active(port: int, token: str | None = None) -> bool:
-    try:
-        req = urllib.request.Request(
-            _bridge_url(port),
-            data=b"return 'ping';",
-            headers=_auth_headers(token),
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            return resp.status == 200
-    except Exception:
-        return False
+def _error_message(payload: Any, fallback: str) -> tuple[str, str | None]:
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict):
+            return str(error.get("message") or fallback), str(error.get("code") or "") or None
+        if error:
+            return str(error), str(payload.get("code") or "") or None
+    if isinstance(payload, str) and payload.strip():
+        return payload.strip(), None
+    return fallback, None
 
 
-def _format_bridge_error(err: Any) -> str:
-    """Normalize bridge/plugin error payloads into a non-empty string."""
-    if err is None:
-        return "unknown bridge error"
-    if isinstance(err, str):
-        text = err.strip()
-        return text or "unknown bridge error"
-    if isinstance(err, dict):
-        for key in ("error", "message", "raw", "name"):
-            value = err.get(key)
-            if value:
-                return str(value)
-        try:
-            dumped = json.dumps(err, ensure_ascii=False)
-        except Exception:
-            dumped = str(err)
-        return dumped if dumped and dumped != "{}" else "unknown bridge error"
-    return str(err)
+def _format_bridge_error(payload: Any) -> str:
+    """Return a stable human-readable RPC error for legacy callers/tests."""
+    return _error_message(payload, "unknown bridge error")[0]
 
 
-def _execute_http(code: str, *, port: int, token: str | None = None, timeout: int = 30) -> dict:
-    try:
-        req = urllib.request.Request(
-            _bridge_url(port),
-            data=code.encode("utf-8"),
-            headers=_auth_headers(token),
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8")
-            try:
-                data = json.loads(body)
-            except json.JSONDecodeError:
-                data = body
-            return {"ok": True, "data": data, "error": None}
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        try:
-            err = json.loads(body)
-        except json.JSONDecodeError:
-            return {"ok": False, "data": None, "error": body or f"HTTP {e.code}"}
-        # Plugin may return {error, name, stack, raw} — keep structured fields
-        message = _format_bridge_error(err if isinstance(err, dict) else {"error": err})
-        payload: dict[str, Any] = {"ok": False, "data": None, "error": message}
-        if isinstance(err, dict):
-            if err.get("name"):
-                payload["error_name"] = err.get("name")
-            if err.get("stack"):
-                payload["error_stack"] = err.get("stack")
-            if err.get("raw") and err.get("raw") != message:
-                payload["error_raw"] = err.get("raw")
-        return payload
-    except TimeoutError as e:
-        return {"ok": False, "data": None, "error": f"timed out: {e}"}
-    except Exception as e:
-        # urllib timeout often surfaces as URLError/timeout subclass
-        msg = str(e)
-        if "timed out" in msg.lower() or "timeout" in msg.lower():
-            return {"ok": False, "data": None, "error": f"timed out: {msg}"}
-        return {"ok": False, "data": None, "error": msg}
-
-
-def _execute_applescript(code: str, *, wait_seconds: int = 3, capture: bool = True) -> dict:
-    _check_applescript_platform()
-
-    if capture and os.path.exists(_RESULT_FILE):
-        os.remove(_RESULT_FILE)
-
-    js_code = _inject_result_capture(code) if capture else code
-    escaped = js_code.replace("\\", "\\\\").replace('"', '\\"')
-
-    menu_click = _MENU_PATHS.get(_LOCALE, _MENU_PATHS["en"])
-
-    applescript = f'''
-tell application "Zotero" to activate
-delay 0.5
--- Close any existing Run JavaScript window first
-tell application "System Events"
-    tell process "zotero"
-        set winNames to name of every window
-        repeat with w in winNames
-            if w contains "JavaScript" or w contains "javascript" then
-                keystroke "w" using command down
-                delay 0.3
-            end if
-        end repeat
-    end tell
-end tell
-delay 0.3
-tell application "System Events"
-    tell process "zotero"
-        {menu_click}
-    end tell
-end tell
-delay 1.5
-tell application "System Events"
-    keystroke "a" using command down
-    delay 0.3
-    set the clipboard to "{escaped}"
-    keystroke "v" using command down
-    delay 0.5
-    keystroke "r" using command down
-end tell
-delay {wait_seconds}
-tell application "System Events"
-    tell process "zotero"
-        keystroke "w" using command down
-    end tell
-end tell
-'''
-    try:
-        subprocess.run(
-            ["osascript", "-e", applescript],
-            capture_output=True, text=True, timeout=wait_seconds + 15,
-        )
-        if capture:
-            return _read_result()
-        return {"ok": True, "error": None}
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "data": None, "error": "AppleScript timed out"}
-    except Exception as e:
-        return {"ok": False, "data": None, "error": str(e)}
-
-
-def _inject_result_capture(code: str) -> str:
-    safe_path = _RESULT_FILE.replace("\\", "/")
-    return (
-        f"var __r = await (async () => {{ {code} }})(); "
-        f"await Zotero.File.putContentsAsync('{safe_path}', JSON.stringify(__r)); "
-        f"return __r;"
+def _rpc_http(
+    op: str,
+    params: dict[str, Any] | None,
+    *,
+    port: int,
+    token: str | None,
+    timeout: int,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    request_id = request_id or str(uuid.uuid4())
+    request_payload = {
+        "apiVersion": _API_VERSION,
+        "requestId": request_id,
+        "op": op,
+        "params": params or {},
+    }
+    request = urllib.request.Request(
+        _bridge_url(port),
+        data=json.dumps(request_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+        headers=_auth_headers(token),
+        method="POST",
     )
-
-
-def _read_result() -> dict:
     try:
-        with open(_RESULT_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        os.remove(_RESULT_FILE)
-        return {"ok": True, "data": data, "error": None}
-    except FileNotFoundError:
-        return {"ok": True, "data": None, "error": None}
-    except json.JSONDecodeError:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+            payload = json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
         try:
-            with open(_RESULT_FILE, "r", encoding="utf-8") as f:
-                raw = f.read()
-            os.remove(_RESULT_FILE)
-            return {"ok": True, "data": raw, "error": None}
-        except Exception as e:
-            return {"ok": True, "data": None, "error": f"JSON decode error: {e}"}
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            payload = raw
+        message, code = _error_message(payload, f"HTTP {exc.code}")
+        return {
+            "ok": False,
+            "data": None,
+            "error": message,
+            "code": code or f"HTTP_{exc.code}",
+            "http_status": exc.code,
+            "rpc": {"apiVersion": _API_VERSION, "requestId": request_id, "op": op},
+        }
+    except json.JSONDecodeError as exc:
+        return {
+            "ok": False,
+            "data": None,
+            "error": f"Bridge returned invalid JSON: {exc}",
+            "code": "INVALID_RESPONSE",
+            "rpc": {"apiVersion": _API_VERSION, "requestId": request_id, "op": op},
+        }
+    except TimeoutError as exc:
+        return {
+            "ok": False,
+            "data": None,
+            "error": f"Bridge request timed out: {exc}",
+            "code": "TIMEOUT",
+            "rpc": {"apiVersion": _API_VERSION, "requestId": request_id, "op": op},
+        }
+    except Exception as exc:
+        message = str(exc)
+        code = "TIMEOUT" if "timed out" in message.lower() else "TRANSPORT_ERROR"
+        return {
+            "ok": False,
+            "data": None,
+            "error": message,
+            "code": code,
+            "rpc": {"apiVersion": _API_VERSION, "requestId": request_id, "op": op},
+        }
 
+    if not isinstance(payload, dict):
+        return {
+            "ok": False,
+            "data": None,
+            "error": "Bridge response must be a JSON object",
+            "code": "INVALID_RESPONSE",
+            "rpc": {"apiVersion": _API_VERSION, "requestId": request_id, "op": op},
+        }
+    if (
+        payload.get("apiVersion") != _API_VERSION
+        or payload.get("requestId") != request_id
+        or payload.get("op") != op
+    ):
+        return {
+            "ok": False,
+            "data": None,
+            "error": "Bridge response does not match the request",
+            "code": "RESPONSE_MISMATCH",
+            "rpc": {"apiVersion": _API_VERSION, "requestId": request_id, "op": op},
+        }
+    rpc_meta = {
+        "apiVersion": payload.get("apiVersion"),
+        "requestId": payload.get("requestId") or request_id,
+        "op": payload.get("op") or op,
+        "level": payload.get("level"),
+        "replayed": bool(payload.get("replayed")),
+    }
+    if payload.get("ok") is not True:
+        message, code = _error_message(payload, "unknown bridge error")
+        return {"ok": False, "data": None, "error": message, "code": code or "RPC_ERROR", "rpc": rpc_meta}
+    return {"ok": True, "data": payload.get("result"), "error": None, "rpc": rpc_meta}
 
-# ── Client class ─────────────────────────────────────────────────────
 
 class JSBridgeClient:
-    """A JS Bridge client bound to a specific Zotero HTTP port.
-
-    All JS Bridge operations go through ``execute_js``, which uses the port
-    established at construction time.  This ensures Connector, Local API,
-    and JS Bridge always talk to the same Zotero instance.
-    """
+    """Compatibility name for the authenticated Zotero RPC client."""
 
     def __init__(self, port: int = _DEFAULT_PORT, token: str | None = None) -> None:
-        self.port = port
-        self.token = token or os.environ.get("ZOTERO_CLI_BRIDGE_TOKEN")
+        self.port = int(port)
+        self.token = token
 
-    # ── Core ──────────────────────────────────────────────────────
+    def rpc(
+        self,
+        op: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: int = 30,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not self.token:
+            return {
+                "ok": False,
+                "data": None,
+                "error": "CLI Bridge token is missing. Rebuild/install the plugin for this Zotero profile.",
+                "code": "BRIDGE_TOKEN_MISSING",
+                "rpc": {"apiVersion": _API_VERSION, "requestId": request_id, "op": op},
+            }
+        return _rpc_http(
+            op,
+            params,
+            port=self.port,
+            token=self.token,
+            timeout=max(1, int(timeout)),
+            request_id=request_id,
+        )
 
     def bridge_endpoint_active(self) -> bool:
-        return _bridge_endpoint_active(self.port, self.token)
+        result = self.rpc("v1.system.ping", timeout=3)
+        data = result.get("data")
+        return bool(result.get("ok") and isinstance(data, dict) and data.get("protocol") == "cli-bridge-rpc")
 
-    def ensure_bridge(self) -> dict:
+    def ensure_bridge(self) -> dict[str, Any]:
         if self.bridge_endpoint_active():
-            return {"ok": True, "data": "HTTP bridge already active", "error": None}
-
+            return {"ok": True, "data": "Authenticated RPC bridge is active", "error": None}
         return {
             "ok": False,
             "data": None,
             "error": (
-                "JS Bridge endpoint not available. "
-                "Install the CLI Bridge plugin: zotero-cli app install-plugin, "
-                "then restart Zotero."
+                "Authenticated RPC Bridge is unavailable. Run: zotero-cli app install-plugin, "
+                "install the generated XPI, and restart Zotero."
             ),
+            "code": "BRIDGE_UNAVAILABLE",
         }
 
-    def execute_js(self, code: str, *, wait_seconds: int = 3, capture: bool = True) -> dict:
-        """Execute JavaScript in Zotero via HTTP bridge (or AppleScript fallback)."""
-        if self.bridge_endpoint_active():
-            return _execute_http(code, port=self.port, token=self.token, timeout=max(wait_seconds, 10))
+    def system_info(self) -> dict[str, Any]:
+        return self.rpc("v1.system.ping", timeout=5)
 
-        reg = self.ensure_bridge()
-        if reg["ok"] and self.bridge_endpoint_active():
-            return _execute_http(code, port=self.port, token=self.token, timeout=max(wait_seconds, 10))
-
-        if sys.platform == "darwin":
-            warnings.warn(
-                "Using the macOS GUI fallback because the authenticated CLI Bridge is unavailable.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            return _execute_applescript(code, wait_seconds=wait_seconds, capture=capture)
-
-        return reg
-
-    def execute_js_http_required(self, code: str, *, wait_seconds: int = 3) -> dict:
-        """Execute JavaScript only through the installed HTTP bridge plugin.
-
-        DOCX zoterify uses this stricter path because GUI fallback cannot safely
-        drive Zotero's word-processor integration state.
-        """
-        if not self.bridge_endpoint_active():
-            return {
-                "ok": False,
-                "data": None,
-                "error": (
-                    "CLI Bridge endpoint is not active. Run: zotero-cli app install-plugin, "
-                    "restart Zotero, then verify with: zotero-cli app plugin-status"
-                ),
-            }
-        return _execute_http(code, port=self.port, token=self.token, timeout=max(wait_seconds, 10))
-
-    # ── Item operations ───────────────────────────────────────────
-
-    def attach_pdf(self, item_key: str, pdf_path: str, *, library_id: int = 1) -> dict:
+    def attach_pdf(self, item_key: str, pdf_path: str, *, library_id: int = 1) -> dict[str, Any]:
         abs_path = os.path.abspath(pdf_path)
         if not os.path.isfile(abs_path):
-            return {"ok": False, "error": f"File not found: {abs_path}"}
-        # On Windows, abspath returns backslashes which break JS string literals
-        # when embedded directly (\t → TAB, \n → newline, etc.).
-        # Must double-escape backslashes for JS, and escape single quotes.
-        safe_path = abs_path.replace("\\", "\\\\").replace("'", "\\'")
-        js = (
-            f"var item = Zotero.Items.getByLibraryAndKey({library_id}, '{item_key}'); "
-            f"if (!item) {{ return 'ERROR: item {item_key} not found'; }} "
-            f"var att = await Zotero.Attachments.importFromFile({{file: '{safe_path}', parentItemID: item.id}}); "
-            f"return 'OK: ' + att.key + ' attached to ' + item.getField('title').substring(0,60);"
+            return {"ok": False, "data": None, "error": f"File not found: {abs_path}", "code": "FILE_NOT_FOUND"}
+        return self.rpc(
+            "v1.attachment.importFile",
+            {"libraryID": library_id, "itemKey": item_key, "path": abs_path},
+            timeout=15,
         )
-        return self.execute_js(js, wait_seconds=4)
 
-    def find_pdf(self, item_key: str, *, library_id: int = 1, timeout: int = 30) -> dict:
-        js = (
-            f"var item = Zotero.Items.getByLibraryAndKey({library_id}, '{item_key}'); "
-            f"if (!item) {{ return 'ERROR: item {item_key} not found'; }} "
-            f"var att = await Zotero.Attachments.addAvailablePDF(item); "
-            f"return att ? 'FOUND: ' + att.key : 'NOT_FOUND: no PDF available for ' + item.getField('title').substring(0,60);"
+    def import_standalone_pdf(
+        self,
+        pdf_path: str,
+        *,
+        title: str,
+        collection_key: str | None = None,
+        tags: list[str] | None = None,
+        library_id: int = 1,
+    ) -> dict[str, Any]:
+        abs_path = os.path.abspath(pdf_path)
+        if not os.path.isfile(abs_path):
+            return {"ok": False, "data": None, "error": f"File not found: {abs_path}", "code": "FILE_NOT_FOUND"}
+        return self.rpc(
+            "v1.attachment.importStandalone",
+            {
+                "libraryID": library_id,
+                "path": abs_path,
+                "title": title,
+                "collectionKey": collection_key,
+                "tags": tags or [],
+            },
+            timeout=30,
         )
-        result = self.execute_js(js, wait_seconds=timeout)
 
-        if result.get("ok") or (result.get("error") and "timed out" not in str(result.get("error", "")).lower()):
+    def find_pdf(self, item_key: str, *, library_id: int = 1, timeout: int = 30) -> dict[str, Any]:
+        result = self.rpc(
+            "v1.attachment.findAvailablePDF",
+            {"libraryID": library_id, "itemKey": item_key},
+            timeout=timeout,
+        )
+        if result.get("ok") or result.get("code") != "TIMEOUT":
             return result
-
-        check_js = (
-            f"var item = Zotero.Items.getByLibraryAndKey({library_id}, '{item_key}'); "
-            f"if (!item) {{ return 'ERROR: item {item_key} not found'; }} "
-            f"var aids = item.getAttachments(); "
-            f"for (var id of aids) {{ var a = Zotero.Items.get(id); "
-            f"  if (a && a.attachmentContentType === 'application/pdf') "
-            f"    return 'FOUND: ' + a.key; }} "
-            f"return 'TIMEOUT: PDF lookup timed out after {timeout}s and no PDF attachment found yet. "
-            f"Zotero may still be downloading — retry shortly or check Zotero manually.';"
+        return self.rpc(
+            "v1.attachment.checkPDF",
+            {"libraryID": library_id, "itemKey": item_key, "timeoutSeconds": timeout},
+            timeout=10,
         )
-        return self.execute_js(check_js, wait_seconds=10)
 
-    def update_item_fields(self, item_key: str, fields_dict: dict[str, str], *, library_id: int = 1) -> dict:
+    def update_item_fields(self, item_key: str, fields_dict: dict[str, str], *, library_id: int = 1) -> dict[str, Any]:
         if not fields_dict:
-            return {"ok": False, "error": "No fields provided"}
-        set_lines = " ".join(
-            f"item.setField('{k}', '{v.replace(chr(39), chr(92) + chr(39))}');"
-            for k, v in fields_dict.items()
+            return {"ok": False, "data": None, "error": "No fields provided", "code": "INVALID_PARAMS"}
+        return self.rpc(
+            "v1.item.updateFields",
+            {"libraryID": library_id, "itemKey": item_key, "fields": fields_dict},
+            timeout=10,
         )
-        js = (
-            f"var item = Zotero.Items.getByLibraryAndKey({library_id}, '{item_key}'); "
-            f"if (!item) {{ return 'ERROR: item {item_key} not found'; }} "
-            f"{set_lines} "
-            f"await item.saveTx(); "
-            f"return 'OK: updated ' + item.getField('title').substring(0,60);"
-        )
-        return self.execute_js(js, wait_seconds=4)
 
-    def manage_tags(self, item_key: str, add_tags: list[str], remove_tags: list[str], *, library_id: int = 1) -> dict:
+    def manage_tags(
+        self,
+        item_key: str,
+        add_tags: list[str],
+        remove_tags: list[str],
+        *,
+        library_id: int = 1,
+    ) -> dict[str, Any]:
         if not add_tags and not remove_tags:
-            return {"ok": False, "error": "No tags to add or remove"}
-        tag_lines = ""
-        for t in add_tags:
-            safe = t.replace("'", "\\'")
-            tag_lines += f"item.addTag('{safe}'); "
-        for t in remove_tags:
-            safe = t.replace("'", "\\'")
-            tag_lines += f"item.removeTag('{safe}'); "
-        js = (
-            f"var item = Zotero.Items.getByLibraryAndKey({library_id}, '{item_key}'); "
-            f"if (!item) {{ return 'ERROR: item {item_key} not found'; }} "
-            f"{tag_lines}"
-            f"await item.saveTx(); "
-            f"return 'OK: tags updated for ' + item.getField('title').substring(0,60);"
+            return {"ok": False, "data": None, "error": "No tags to add or remove", "code": "INVALID_PARAMS"}
+        return self.rpc(
+            "v1.item.updateTags",
+            {"libraryID": library_id, "itemKey": item_key, "add": add_tags, "remove": remove_tags},
+            timeout=10,
         )
-        return self.execute_js(js, wait_seconds=4)
 
-    def delete_item(self, item_key: str, *, library_id: int = 1) -> dict:
-        js = (
-            f"var item = Zotero.Items.getByLibraryAndKey({library_id}, '{item_key}'); "
-            f"if (!item) {{ return 'ERROR: item {item_key} not found'; }} "
-            f"var title = item.getField('title').substring(0,60); "
-            f"item.deleted = true; await item.saveTx(); "
-            f"return 'TRASHED: ' + title;"
+    def plan_item_trash(self, item_key: str, *, library_id: int = 1) -> dict[str, Any]:
+        return self.rpc("v1.item.trash.plan", {"libraryID": library_id, "itemKey": item_key}, timeout=10)
+
+    def execute_item_trash(self, plan_id: str, *, request_id: str | None = None) -> dict[str, Any]:
+        return self.rpc("v1.item.trash.execute", {"planId": plan_id}, timeout=15, request_id=request_id)
+
+    def find_duplicates(self, *, limit: int = 50, library_id: int = 1) -> dict[str, Any]:
+        return self.rpc("v1.items.findDuplicates", {"libraryID": library_id, "limit": limit}, timeout=15)
+
+    def get_annotations(self, item_key: str, *, library_id: int = 1) -> dict[str, Any]:
+        return self.rpc("v1.item.getAnnotations", {"libraryID": library_id, "itemKey": item_key}, timeout=10)
+
+    def import_from_doi(
+        self,
+        doi: str,
+        *,
+        collection_key: str | None = None,
+        tags: list[str] | None = None,
+        library_id: int = 1,
+    ) -> dict[str, Any]:
+        return self._import_identifier(
+            "DOI", doi, collection_key=collection_key, tags=tags, library_id=library_id
         )
-        return self.execute_js(js, wait_seconds=4)
 
-    def find_duplicates(self, *, limit: int = 50, library_id: int = 1) -> dict:
-        js = (
-            f"try {{ var dup = new Zotero.Duplicates({library_id}); "
-            f"await dup._findDuplicates(); "
-            f"var map = dup.getSetItemsByItemID(); "
-            f"var itemIDs = Object.keys(map).map(Number).filter(Boolean); "
-            f"var items = itemIDs.map(id => Zotero.Items.get(id)).filter(i => i && !i.isAttachment() && !i.isNote()); "
-            f"return {{count: items.length, items: items.slice(0, {limit}).map(i => ({{key: i.key, "
-            f"title: i.getField('title').substring(0,80), date: i.getField('date'), "
-            f"setID: map[i.id]}}))}}; "
-            f"}} catch(e) {{ return {{error: e.message, count: 0, items: []}}; }}"
+    def import_from_pmid(
+        self,
+        pmid: str,
+        *,
+        collection_key: str | None = None,
+        tags: list[str] | None = None,
+        library_id: int = 1,
+    ) -> dict[str, Any]:
+        return self._import_identifier(
+            "PMID", pmid, collection_key=collection_key, tags=tags, library_id=library_id
         )
-        return self.execute_js(js, wait_seconds=10)
 
-    def get_annotations(self, item_key: str, *, library_id: int = 1) -> dict:
-        js = (
-            f"var item = Zotero.Items.getByLibraryAndKey({library_id}, '{item_key}'); "
-            f"if (!item) {{ return 'ERROR: item {item_key} not found'; }} "
-            f"if (item.isAttachment && item.isAttachment()) {{ "
-            f"  var parent = Zotero.Items.get(item.parentItemID); "
-            f"  if (!parent) {{ return 'ERROR: attachment has no parent item'; }} "
-            f"  item = parent; "
-            f"}} "
-            f"var attIDs = item.getAttachments(); "
-            f"var allAnnots = []; "
-            f"for (var aid of attIDs) {{ "
-            f"  var att = Zotero.Items.get(aid); "
-            f"  if (att && att.isPDFAttachment && att.isPDFAttachment()) {{ "
-            f"    try {{ var annots = att.getAnnotations(); "
-            f"      allAnnots = allAnnots.concat(annots.map(a => ({{type: a.annotationType, "
-            f"        text: (a.annotationText || '').substring(0, 200), "
-            f"        comment: a.annotationComment || '', color: a.annotationColor || '', "
-            f"        page: a.annotationPageLabel || ''}})));  "
-            f"    }} catch(e) {{}} "
-            f"  }} "
-            f"}} "
-            f"return {{count: allAnnots.length, annotations: allAnnots}};"
+    def _import_identifier(
+        self,
+        identifier_type: str,
+        value: str,
+        *,
+        collection_key: str | None,
+        tags: list[str] | None,
+        library_id: int,
+    ) -> dict[str, Any]:
+        return self.rpc(
+            "v1.import.identifier",
+            {
+                "libraryID": library_id,
+                "identifierType": identifier_type,
+                "value": value,
+                "collectionKey": collection_key,
+                "tags": tags or [],
+            },
+            timeout=60,
         )
-        return self.execute_js(js, wait_seconds=5)
 
-    # ── Import operations ─────────────────────────────────────────
+    def find_items_by_doi(self, doi: str, *, library_id: int = 1, limit: int = 20) -> dict[str, Any]:
+        return self.rpc("v1.items.findByDOI", {"libraryID": library_id, "doi": doi, "limit": limit}, timeout=10)
 
-    @staticmethod
-    def _build_post_import_js(collection_key: str | None, tags: list[str] | None, library_id: int) -> str:
-        parts: list[str] = []
-        if collection_key:
-            parts.append(
-                f"var col = Zotero.Collections.getByLibraryAndKey({library_id}, '{collection_key}'); "
-                f"if (col) {{ item.addToCollection(col.id); }}"
-            )
-        if tags:
-            for t in tags:
-                safe = t.replace("'", "\\'")
-                parts.append(f"item.addTag('{safe}');")
-        if collection_key or tags:
-            parts.append("await item.saveTx();")
-        return " ".join(parts)
-
-    def import_from_doi(self, doi: str, *, collection_key: str | None = None, tags: list[str] | None = None, library_id: int = 1) -> dict:
-        """Import by DOI via Zotero Translate.Search.
-
-        Returns a transport envelope ``{ok, data, error}``. On HTTP success,
-        ``data`` is a structured payload::
-
-            {ok, code?, key?, title?, DOI?, source?, error?}
-
-        Callers should inspect ``data.ok`` (application-level), not only transport ``ok``.
-        """
-        safe_doi = doi.replace("'", "\\'")
-        post_import_js = self._build_post_import_js(collection_key, tags, library_id)
-        js = (
-            "try { "
-            f"var translate = new Zotero.Translate.Search(); "
-            f"translate.setIdentifier({{DOI: '{safe_doi}'}}); "
-            f"var translators = await translate.getTranslators(); "
-            f"if (!translators || !translators.length) {{ "
-            f"  return {{ok:false, code:'NO_TRANSLATOR', error:'No DOI translators available for {safe_doi}', DOI:'{safe_doi}'}}; "
-            f"}} "
-            f"translate.setTranslator(translators); "
-            f"var items = await translate.translate({{libraryID: {library_id}}}); "
-            f"if (!items || !items.length) {{ "
-            f"  return {{ok:false, code:'TRANSLATOR_EMPTY', error:'No items returned from any translator for DOI {safe_doi}', DOI:'{safe_doi}'}}; "
-            f"}} "
-            f"var item = items[0]; "
-            f"{post_import_js} "
-            f"return {{ok:true, code:'IMPORTED', key: item.key, title: item.getField('title'), DOI: item.getField('DOI') || '{safe_doi}', source:'zotero-translator'}}; "
-            "} catch (e) { "
-            "  return {ok:false, code:'TRANSLATOR_ERROR', error: (e && (e.message || e.toString && e.toString()) || String(e)), "
-            "          name: e && e.name || null, stack: e && e.stack ? String(e.stack).slice(0,500) : null}; "
-            "}"
+    def list_items_missing_pdf(self, collection_key: str, *, library_id: int = 1) -> dict[str, Any]:
+        return self.rpc(
+            "v1.collection.itemsMissingPDF",
+            {"libraryID": library_id, "collectionKey": collection_key},
+            timeout=15,
         )
-        return self.execute_js(js, wait_seconds=45)
 
-    def import_from_pmid(self, pmid: str, *, collection_key: str | None = None, tags: list[str] | None = None, library_id: int = 1) -> dict:
-        safe_pmid = pmid.replace("'", "\\'")
-        post_import_js = self._build_post_import_js(collection_key, tags, library_id)
-        js = (
-            "try { "
-            f"var translate = new Zotero.Translate.Search(); "
-            f"translate.setIdentifier({{PMID: '{safe_pmid}'}}); "
-            f"var translators = await translate.getTranslators(); "
-            f"if (!translators || !translators.length) {{ "
-            f"  return {{ok:false, code:'NO_TRANSLATOR', error:'No PMID translators available for {safe_pmid}', PMID:'{safe_pmid}'}}; "
-            f"}} "
-            f"translate.setTranslator(translators); "
-            f"var items = await translate.translate({{libraryID: {library_id}}}); "
-            f"if (!items || !items.length) {{ "
-            f"  return {{ok:false, code:'TRANSLATOR_EMPTY', error:'No items returned from any translator for PMID {safe_pmid}', PMID:'{safe_pmid}'}}; "
-            f"}} "
-            f"var item = items[0]; "
-            f"{post_import_js} "
-            f"return {{ok:true, code:'IMPORTED', key: item.key, title: item.getField('title'), DOI: item.getField('DOI') || '', source:'zotero-translator'}}; "
-            "} catch (e) { "
-            "  return {ok:false, code:'TRANSLATOR_ERROR', error: (e && (e.message || e.toString && e.toString()) || String(e)), "
-            "          name: e && e.name || null, stack: e && e.stack ? String(e.stack).slice(0,500) : null}; "
-            "}"
+    def search_fulltext(self, query: str, *, limit: int = 10, library_id: int = 1) -> dict[str, Any]:
+        return self.rpc("v1.items.searchFulltext", {"libraryID": library_id, "query": query, "limit": limit}, timeout=15)
+
+    def search_annotations(
+        self,
+        query: str = "",
+        *,
+        colors: list[str] | None = None,
+        limit: int = 20,
+        library_id: int = 1,
+    ) -> dict[str, Any]:
+        return self.rpc(
+            "v1.annotations.search",
+            {"libraryID": library_id, "query": query, "colors": colors or [], "limit": limit},
+            timeout=15,
         )
-        return self.execute_js(js, wait_seconds=45)
 
-    def find_items_by_doi(self, doi: str, *, library_id: int = 1, limit: int = 20) -> dict:
-        """Search library items by DOI field (via Zotero.Search)."""
-        safe_doi = doi.replace("'", "\\'")
-        js = (
-            f"var s = new Zotero.Search(); "
-            f"s.libraryID = {library_id}; "
-            f"s.addCondition('DOI', 'is', '{safe_doi}'); "
-            f"var ids = await s.search(); "
-            f"var items = await Zotero.Items.getAsync(ids); "
-            f"return items.slice(0, {int(limit)}).filter(i => i.isRegularItem()).map(i => ({{"
-            f"key: i.key, title: i.getField('title'), DOI: i.getField('DOI'), "
-            f"date: i.getField('date')"
-            f"}}));"
+    def add_to_collection(self, item_key: str, collection_key: str, *, library_id: int = 1) -> dict[str, Any]:
+        return self.rpc(
+            "v1.collection.addItem",
+            {"libraryID": library_id, "itemKey": item_key, "collectionKey": collection_key},
+            timeout=10,
         )
-        return self.execute_js(js, wait_seconds=10)
-
-    def list_items_missing_pdf(self, collection_key: str, *, library_id: int = 1) -> dict:
-        """Return regular items in a collection that lack a PDF attachment."""
-        js = (
-            f"var c = Zotero.Collections.getByLibraryAndKey({library_id}, '{collection_key}'); "
-            f"if (!c) {{ return {{ok:false, error:'collection {collection_key} not found'}}; }} "
-            "var ids = c.getChildItems(true); "
-            "var items = ids.map(id => Zotero.Items.get(id)).filter(i => i && i.isRegularItem && i.isRegularItem()); "
-            "var missing = []; "
-            "for (var item of items) { "
-            "  var aids = item.getAttachments(); "
-            "  var hasPdf = false; "
-            "  for (var aid of aids) { "
-            "    var a = Zotero.Items.get(aid); "
-            "    if (a && a.attachmentContentType === 'application/pdf') { hasPdf = true; break; } "
-            "  } "
-            "  if (!hasPdf) { "
-            "    missing.push({key: item.key, title: item.getField('title'), DOI: item.getField('DOI') || ''}); "
-            "  } "
-            "} "
-            "return {ok:true, total: items.length, missing: missing, missing_count: missing.length};"
-        )
-        return self.execute_js(js, wait_seconds=15)
-
-    # ── Search operations ─────────────────────────────────────────
-
-    def search_fulltext(self, query: str, *, limit: int = 10, library_id: int = 1) -> dict:
-        safe_query = query.replace("'", "\\'")
-        js = (
-            f"var s = new Zotero.Search(); "
-            f"s.libraryID = {library_id}; "
-            f"s.addCondition('fulltextContent', 'contains', '{safe_query}'); "
-            f"var ids = await s.search(); "
-            f"var items = await Zotero.Items.getAsync(ids); "
-            f"return items.slice(0, {limit}).map(i => ({{key: i.key, title: i.getField('title'), date: i.getField('date')}}));"
-        )
-        return self.execute_js(js, wait_seconds=8)
-
-    def search_annotations(self, query: str = "", *, colors: list[str] | None = None, limit: int = 20, library_id: int = 1) -> dict:
-        if query:
-            safe_q = query.replace("'", "\\'")
-            search_cond = f"s.addCondition('annotationText', 'contains', '{safe_q}');"
-        else:
-            search_cond = "s.addCondition('itemType', 'is', 'annotation');"
-
-        color_filter = "true"
-        if colors:
-            color_list = json.dumps(colors)
-            color_filter = f"{color_list}.includes(a.annotationColor)"
-
-        js = (
-            f"var s = new Zotero.Search(); s.libraryID = {library_id}; "
-            f"{search_cond} "
-            f"var ids = await s.search(); "
-            f"var annots = await Zotero.Items.getAsync(ids); "
-            f"var filtered = annots.filter(a => {color_filter}); "
-            f"return filtered.slice(0, {limit}).map(a => {{ "
-            f"var parent = Zotero.Items.get(a.parentItemID); "
-            f"var grandparent = parent ? Zotero.Items.get(parent.parentItemID) : null; "
-            f"var title = grandparent ? grandparent.getField('title').substring(0,60) : (parent ? parent.getField('title').substring(0,60) : ''); "
-            f"return {{type: a.annotationType, text: (a.annotationText || '').substring(0,200), "
-            f"comment: a.annotationComment || '', color: a.annotationColor || '', "
-            f"page: a.annotationPageLabel || '', parentTitle: title}}; }});"
-        )
-        return self.execute_js(js, wait_seconds=8)
-
-    # ── Collection operations ─────────────────────────────────────
-
-    def add_to_collection(self, item_key: str, collection_key: str, *, library_id: int = 1) -> dict:
-        js = (
-            f"var item = Zotero.Items.getByLibraryAndKey({library_id}, '{item_key}'); "
-            f"if (!item) {{ return 'ERROR: item {item_key} not found'; }} "
-            f"var col = Zotero.Collections.getByLibraryAndKey({library_id}, '{collection_key}'); "
-            f"if (!col) {{ return 'ERROR: collection {collection_key} not found'; }} "
-            f"item.addToCollection(col.id); "
-            f"await item.saveTx(); "
-            f"return 'OK: added ' + item.getField('title').substring(0,60) + ' to ' + col.name;"
-        )
-        return self.execute_js(js, wait_seconds=5)
 
     def move_to_collection(
         self,
@@ -609,108 +373,106 @@ class JSBridgeClient:
         from_keys: list[str] | None = None,
         all_other_collections: bool = False,
         library_id: int = 1,
-    ) -> dict:
-        from_json = json.dumps(from_keys or [])
-        js = (
-            f"var item = Zotero.Items.getByLibraryAndKey({library_id}, '{item_key}'); "
-            f"if (!item) {{ return 'ERROR: item {item_key} not found'; }} "
-            f"var target = Zotero.Collections.getByLibraryAndKey({library_id}, '{collection_key}'); "
-            f"if (!target) {{ return 'ERROR: collection {collection_key} not found'; }} "
-            f"var fromKeys = {from_json}; "
-            "item.addToCollection(target.id); "
-            "for (var cid of item.getCollections()) { "
-            "  if (cid === target.id) continue; "
-            "  var col = Zotero.Collections.get(cid); "
-            f"  if ({str(bool(all_other_collections)).lower()} || (col && fromKeys.includes(col.key))) item.removeFromCollection(cid); "
-            "} "
-            "await item.saveTx(); "
-            "return {ok:true, key:item.key, target:target.key, collections:item.getCollections()};"
+    ) -> dict[str, Any]:
+        return self.rpc(
+            "v1.collection.moveItem",
+            {
+                "libraryID": library_id,
+                "itemKey": item_key,
+                "targetCollectionKey": collection_key,
+                "fromCollectionKeys": from_keys or [],
+                "allOtherCollections": bool(all_other_collections),
+            },
+            timeout=10,
         )
-        return self.execute_js(js, wait_seconds=5)
 
-    def remove_from_collection(self, item_key: str, collection_key: str, *, library_id: int = 1) -> dict:
-        js = (
-            f"var item = Zotero.Items.getByLibraryAndKey({library_id}, '{item_key}'); "
-            f"if (!item) {{ return 'ERROR: item {item_key} not found'; }} "
-            f"var col = Zotero.Collections.getByLibraryAndKey({library_id}, '{collection_key}'); "
-            f"if (!col) {{ return 'ERROR: collection {collection_key} not found'; }} "
-            f"item.removeFromCollection(col.id); "
-            f"await item.saveTx(); "
-            f"return 'OK: removed ' + item.getField('title').substring(0,50) + ' from ' + col.name;"
+    def remove_from_collection(self, item_key: str, collection_key: str, *, library_id: int = 1) -> dict[str, Any]:
+        return self.rpc(
+            "v1.collection.removeItem",
+            {"libraryID": library_id, "itemKey": item_key, "collectionKey": collection_key},
+            timeout=10,
         )
-        return self.execute_js(js, wait_seconds=4)
 
-    def create_collection(self, name: str, *, parent_key: str | None = None, library_id: int = 1) -> dict:
-        safe_name = name.replace("'", "\\'")
-        parent_js = ""
-        if parent_key:
-            parent_js = (
-                f"var parent = Zotero.Collections.getByLibraryAndKey({library_id}, '{parent_key}'); "
-                f"if (parent) {{ col.parentID = parent.id; }} "
-            )
-        js = (
-            f"var col = new Zotero.Collection(); "
-            f"col.name = '{safe_name}'; "
-            f"col.libraryID = {library_id}; "
-            f"{parent_js}"
-            f"await col.saveTx(); "
-            f"return {{key: col.key, id: col.id, name: col.name, libraryID: {library_id}}};"
+    def create_collection(self, name: str, *, parent_key: str | None = None, library_id: int = 1) -> dict[str, Any]:
+        return self.rpc(
+            "v1.collection.create",
+            {"libraryID": library_id, "name": name, "parentKey": parent_key},
+            timeout=10,
         )
-        return self.execute_js(js, wait_seconds=4)
 
-    def delete_collection(self, collection_key: str, *, delete_items: bool = False, library_id: int = 1) -> dict:
-        if delete_items:
-            return {
-                "ok": False,
-                "data": None,
-                "error": "Deleting a collection's items is disabled in the safe build.",
-            }
-        js = (
-            f"var col = Zotero.Collections.getByLibraryAndKey({library_id}, '{collection_key}'); "
-            f"if (!col) {{ return 'ERROR: collection {collection_key} not found'; }} "
-            f"var name = col.name; "
-            "await col.eraseTx({deleteItems: false}); "
-            f"return 'DELETED: collection ' + name;"
+    def plan_collection_delete(self, collection_key: str, *, library_id: int = 1) -> dict[str, Any]:
+        return self.rpc(
+            "v1.collection.delete.plan",
+            {"libraryID": library_id, "collectionKey": collection_key},
+            timeout=10,
         )
-        return self.execute_js(js, wait_seconds=4)
 
-    def update_collection(self, collection_key: str, *, name: str | None = None, parent_key: str | None = None, library_id: int = 1) -> dict:
-        set_lines = ""
-        if name:
-            safe_name = name.replace("'", "\\'")
-            set_lines += f"col.name = '{safe_name}'; "
-        if parent_key:
-            set_lines += (
-                f"var parent = Zotero.Collections.getByLibraryAndKey({library_id}, '{parent_key}'); "
-                f"if (parent) {{ col.parentID = parent.id; }} "
-            )
-        if not set_lines:
-            return {"ok": False, "data": None, "error": "No changes specified (use --name or --parent)"}
-        js = (
-            f"var col = Zotero.Collections.getByLibraryAndKey({library_id}, '{collection_key}'); "
-            f"if (!col) {{ return 'ERROR: collection {collection_key} not found'; }} "
-            f"{set_lines}"
-            f"await col.saveTx(); "
-            f"return 'OK: updated collection ' + col.name;"
-        )
-        return self.execute_js(js, wait_seconds=4)
+    def execute_collection_delete(self, plan_id: str, *, request_id: str | None = None) -> dict[str, Any]:
+        return self.rpc("v1.collection.delete.execute", {"planId": plan_id}, timeout=15, request_id=request_id)
 
-    def collection_stats(self, collection_key: str, *, library_id: int = 1) -> dict:
-        js = (
-            f"var c = Zotero.Collections.getByLibraryAndKey({library_id}, '{collection_key}'); "
-            f"if (!c) {{ return 'ERROR: collection {collection_key} not found'; }} "
-            f"var ids = c.getChildItems(true); "
-            f"var items = ids.map(id => Zotero.Items.get(id)).filter(i => i && !i.isAttachment() && !i.isNote()); "
-            f"var total = items.length; "
-            f"var withPDF = items.filter(i => i.getAttachments().some(aid => {{ "
-            f"var a = Zotero.Items.get(aid); return a && a.attachmentContentType === 'application/pdf'; }})).length; "
-            f"var years = {{}}; var journals = {{}}; "
-            f"items.forEach(i => {{ var y = (i.getField('date') || '').substring(0,4); if (y) years[y] = (years[y]||0) + 1; "
-            f"var j = i.getField('publicationTitle') || ''; if (j) journals[j] = (journals[j]||0) + 1; }}); "
-            f"return {{total: total, withPDF: withPDF, noPDF: total - withPDF, byYear: years, "
-            f"topJournals: Object.entries(journals).sort((a,b)=>b[1]-a[1]).slice(0,10).map(e=>({{journal:e[0],count:e[1]}}))}};"
+    def update_collection(
+        self,
+        collection_key: str,
+        *,
+        name: str | None = None,
+        parent_key: str | None = None,
+        library_id: int = 1,
+    ) -> dict[str, Any]:
+        if name is None and parent_key is None:
+            return {"ok": False, "data": None, "error": "No changes specified", "code": "INVALID_PARAMS"}
+        return self.rpc(
+            "v1.collection.update",
+            {"libraryID": library_id, "collectionKey": collection_key, "name": name, "parentKey": parent_key},
+            timeout=10,
         )
-        return self.execute_js(js, wait_seconds=8)
+
+    def collection_stats(self, collection_key: str, *, library_id: int = 1) -> dict[str, Any]:
+        return self.rpc("v1.collection.stats", {"libraryID": library_id, "collectionKey": collection_key}, timeout=15)
+
+    def add_note(self, item_key: str, note_html: str, *, library_id: int = 1) -> dict[str, Any]:
+        return self.rpc(
+            "v1.note.add",
+            {"libraryID": library_id, "itemKey": item_key, "html": note_html},
+            timeout=15,
+        )
+
+    def plan_merge(self, keep_key: str, merge_keys: list[str], *, library_id: int = 1) -> dict[str, Any]:
+        return self.rpc(
+            "v1.merge.plan",
+            {"libraryID": library_id, "keepKey": keep_key, "mergeKeys": merge_keys},
+            timeout=20,
+        )
+
+    def execute_merge(self, plan_id: str, *, request_id: str | None = None) -> dict[str, Any]:
+        return self.rpc("v1.merge.execute", {"planId": plan_id}, timeout=60, request_id=request_id)
+
+    def docx_probe(self) -> dict[str, Any]:
+        return self.rpc("v1.docx.probe", timeout=15)
+
+    def docx_convert(
+        self,
+        *,
+        placeholders: list[dict[str, Any]],
+        bibliography_placeholder: dict[str, Any] | None,
+        style: str,
+        locale: str,
+        field_type: str,
+        bibliography: str,
+    ) -> dict[str, Any]:
+        return self.rpc(
+            "v1.docx.convert",
+            {
+                "placeholders": placeholders,
+                "bibliography": {"mode": bibliography, "placeholder": bibliography_placeholder},
+                "style": style,
+                "locale": locale,
+                "fieldType": field_type,
+            },
+            timeout=75,
+        )
+
+    def trigger_sync(self) -> dict[str, Any]:
+        return self.rpc("v1.sync.run", timeout=60)
 
     def find_pdfs_in_collection(
         self,
@@ -719,72 +481,42 @@ class JSBridgeClient:
         library_id: int = 1,
         timeout_per_item: int = 45,
         limit: int | None = None,
-    ) -> dict:
-        """Find PDFs for items missing attachments, one item at a time.
-
-        Avoids a single long-lived JS call that times out on larger collections.
-        Returns a transport envelope whose ``data`` is a progress summary.
-        """
+    ) -> dict[str, Any]:
         listed = self.list_items_missing_pdf(collection_key, library_id=library_id)
         if not listed.get("ok"):
             return listed
         payload = listed.get("data")
         if not isinstance(payload, dict) or payload.get("ok") is False:
-            err = None
-            if isinstance(payload, dict):
-                err = payload.get("error")
             return {
                 "ok": False,
                 "data": None,
-                "error": err or listed.get("error") or "failed to list items missing PDFs",
+                "error": (payload or {}).get("error") if isinstance(payload, dict) else "failed to list missing PDFs",
             }
         missing = list(payload.get("missing") or [])
         if limit is not None:
             missing = missing[: max(0, int(limit))]
-
         details: list[dict[str, Any]] = []
         found = 0
         for entry in missing:
             key = entry.get("key")
-            title = (entry.get("title") or "")[:60]
             if not key:
-                details.append({"key": None, "title": title, "status": "ERROR", "error": "missing item key"})
+                details.append({"key": None, "status": "ERROR", "error": "missing item key"})
                 continue
             result = self.find_pdf(key, library_id=library_id, timeout=timeout_per_item)
-            status = "ERROR"
-            message = None
-            att_key = None
-            if result.get("ok"):
-                data = result.get("data")
-                text = data if isinstance(data, str) else str(data)
-                if isinstance(text, str) and text.startswith("FOUND:"):
-                    status = "FOUND"
-                    found += 1
-                    att_key = text.split("FOUND:", 1)[-1].strip()
-                elif isinstance(text, str) and text.startswith("NOT_FOUND"):
-                    status = "NOT_FOUND"
-                    message = text
-                elif isinstance(text, str) and text.startswith("TIMEOUT"):
-                    status = "TIMEOUT"
-                    message = text
-                else:
-                    status = "UNKNOWN"
-                    message = text
-            else:
-                message = result.get("error") or "find_pdf failed"
-                if message and "timed out" in str(message).lower():
-                    status = "TIMEOUT"
+            data = result.get("data")
+            status = data.get("status") if isinstance(data, dict) else "ERROR"
+            if status == "FOUND":
+                found += 1
             details.append(
                 {
                     "key": key,
-                    "title": title,
+                    "title": (entry.get("title") or "")[:60],
                     "DOI": entry.get("DOI") or "",
-                    "status": status,
-                    "attachment_key": att_key,
-                    "message": message,
+                    "status": status or "UNKNOWN",
+                    "attachment_key": data.get("attachmentKey") if isinstance(data, dict) else None,
+                    "message": data.get("message") if isinstance(data, dict) else result.get("error"),
                 }
             )
-
         summary = {
             "ok": True,
             "collection": collection_key,
@@ -800,35 +532,12 @@ class JSBridgeClient:
         }
         return {"ok": True, "data": summary, "error": None}
 
-    # ── Misc ──────────────────────────────────────────────────────
-
-    def trigger_sync(self) -> dict:
-        js = "await Zotero.Sync.Runner.sync(); return 'Sync completed';"
-        return self.execute_js(js, wait_seconds=30)
-
-
-# ── Backward-compatible module-level API ─────────────────────────────
-#
-# These free functions create a default client using ZOTERO_HTTP_PORT
-# or 23119.  New code should prefer JSBridgeClient(port=...) directly.
 
 def _default_port() -> int:
-    env_port = os.environ.get("ZOTERO_HTTP_PORT", "").strip()
-    if env_port:
+    raw = os.environ.get("ZOTERO_HTTP_PORT", "").strip()
+    if raw:
         try:
-            return int(env_port)
+            return int(raw)
         except ValueError:
             pass
     return _DEFAULT_PORT
-
-
-def bridge_endpoint_active() -> bool:
-    return _bridge_endpoint_active(_default_port(), os.environ.get("ZOTERO_CLI_BRIDGE_TOKEN"))
-
-
-def ensure_bridge() -> dict:
-    return JSBridgeClient(_default_port()).ensure_bridge()
-
-
-def execute_js(code: str, *, wait_seconds: int = 3, capture: bool = True) -> dict:
-    return JSBridgeClient(_default_port()).execute_js(code, wait_seconds=wait_seconds, capture=capture)

@@ -69,6 +69,7 @@ Version=2
         'user_pref("extensions.zotero.httpServer.localAPI.enabled", false);\n'
     )
     (profile_dir / "prefs.js").write_text(prefs_js, encoding="utf-8")
+    (profile_dir / "cli-anything-zotero-bridge-token").write_text("test-secret\n", encoding="utf-8")
 
     application_ini = """[App]
 Vendor=Zotero
@@ -674,18 +675,40 @@ def fake_zotero_http_server(
                 self._json_response(201, attachment)
                 return
 
-            if self.path.startswith("/cli-bridge/eval"):
-                # Fake JS Bridge: parse the JS code and return a mock response
-                js_code = decoded_body
-                # For note creation, return a fake success response
-                if "saveTx" in js_code and "setNote" in js_code:
-                    self._json_response(200, {"key": "MOCKNOTE", "itemID": 99999})
-                elif "removeFromCollection" in js_code:
-                    self._json_response(200, "OK: removed item from collection")
-                elif "addToCollection" in js_code:
-                    self._json_response(200, "OK: added item to collection")
+            if self.path.startswith("/cli-bridge/rpc"):
+                request = json.loads(decoded_body or "{}")
+                call["rpc"] = request
+                operation = request.get("op")
+                params = request.get("params") or {}
+                result: object
+                if operation == "v1.system.ping":
+                    result = {"protocol": "cli-bridge-rpc", "apiVersion": 1, "zoteroVersion": "9.0.6"}
+                elif operation == "v1.note.add":
+                    result = {"key": "MOCKNOTE", "itemID": 99999, "title": "Sample Title"}
+                elif operation == "v1.collection.removeItem":
+                    result = {"status": "REMOVED", "itemKey": params.get("itemKey"), "collectionKey": params.get("collectionKey")}
+                elif operation == "v1.collection.addItem":
+                    result = {"status": "ADDED", "itemKey": params.get("itemKey"), "collectionKey": params.get("collectionKey")}
+                elif operation == "v1.collection.moveItem":
+                    result = {"ok": True, "key": params.get("itemKey"), "target": params.get("targetCollectionKey")}
+                elif operation == "v1.merge.plan":
+                    result = {"planId": "PLAN-MERGE-1234", "expiresAt": "2099-01-01T00:00:00Z", "preview": {
+                        "keep": {"key": params.get("keepKey"), "tags": [], "collections": []},
+                        "others": [{"key": key, "tags": [], "collections": [], "nAttachments": 0, "nNotes": 0} for key in params.get("mergeKeys", [])],
+                        "missing": [], "will": {"move_attachments": 0, "move_notes": 0, "add_tags": [], "add_collections": [], "trash_items": params.get("mergeKeys", [])},
+                    }}
+                elif operation == "v1.merge.execute":
+                    result = {"status": "MERGED", "keepKey": "KEEPKEY1", "trashedItems": ["OTHERKEY"], "movedChildren": 0}
                 else:
-                    self._json_response(200, "mock-bridge-ok")
+                    result = {"status": "MOCK_OK", "op": operation}
+                self._json_response(200, {
+                    "apiVersion": 1,
+                    "requestId": request.get("requestId"),
+                    "op": operation,
+                    "level": "R" if operation in {"v1.system.ping", "v1.merge.plan"} else "M",
+                    "ok": True,
+                    "result": result,
+                })
                 return
 
             if self.path.startswith("/v1/responses"):

@@ -5,8 +5,12 @@ from __future__ import annotations
 import json
 import os
 import time
+import threading
 from pathlib import Path
 from typing import Any
+
+
+_AUDIT_LOCK = threading.Lock()
 
 
 def audit_dir() -> Path:
@@ -61,8 +65,12 @@ def log_event(
             entry[key] = str(value)[:500]
 
     path = audit_path()
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    with _AUDIT_LOCK:
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
     return entry
 
 
@@ -101,6 +109,8 @@ def log_payload(payload: dict[str, Any], *, action: str | None = None) -> dict[s
         arxiv_id=payload.get("arxiv_id"),
         succeeded=payload.get("succeeded"),
         failed=payload.get("failed"),
+        plan_id=payload.get("plan_id"),
+        rpc=payload.get("rpc"),
         found=payload.get("found"),
         checked=payload.get("checked"),
     )

@@ -18,8 +18,8 @@ Complete command reference for `zotero-cli`. For installation and quick start, s
 | `app version` | Package and Zotero version |
 | `app launch` | Launch Zotero if not running |
 | `app enable-local-api` | Enable Local API in Zotero prefs |
-| `app plugin-status` | Check JS Bridge plugin installation |
-| `app install-plugin` | Install/update the JS Bridge plugin |
+| `app plugin-status` | Check RPC Bridge plugin installation |
+| `app install-plugin` | Install/update the RPC Bridge plugin |
 
 ## item -- Item Operations
 
@@ -34,25 +34,27 @@ Complete command reference for `zotero-cli`. For installation and quick start, s
 | `item attachments <ref>` | List attachments | SQLite |
 | `item notes <ref>` | List notes | SQLite |
 | `item file <ref>` | Get attachment file path | SQLite |
-| `item fetch-pdf <key> [--sources ...] [--force]` | Zotero find-pdf + OA cascade, then attach | JS Bridge + HTTP |
-| `item find-pdf <key>` | Zotero built-in Find Available PDF only | JS Bridge |
-| `item duplicates [--by doi|title|zotero]` | Find duplicate groups | SQLite / JS Bridge |
-| `item merge KEEP OTHER... [--dry-run/--confirm]` | Merge items into keep key | JS Bridge |
+| `item fetch-pdf <key> [--sources ...] [--force]` | Zotero find-pdf + OA cascade, then attach | RPC Bridge + HTTP |
+| `item find-pdf <key>` | Zotero built-in Find Available PDF only | RPC Bridge |
+| `item duplicates [--by doi|title|zotero]` | Find duplicate groups | SQLite / RPC Bridge |
+| `item merge KEEP OTHER... [--dry-run]` | Create an expiring merge plan | RPC Bridge |
+| `item merge KEEP OTHER... --confirm --plan-id ID` | Execute the reviewed merge plan | RPC Bridge |
 
-| `item attach <key> <pdf>` | Attach local PDF | JS Bridge |
+| `item attach <key> <pdf>` | Attach local PDF | RPC Bridge |
 | `item context <ref>` | Build LLM-ready context | SQLite |
 | `item export <ref> --format bibtex` | Export RIS/BibTeX/CSL JSON/CSV | Local API |
 | `item citation <ref>` | Render inline citation | Local API |
 | `item bibliography <ref>` | Render bibliography entry | Local API |
-| `item search-fulltext <query>` | Search inside PDF text | JS Bridge |
-| `item search-annotations <query>` | Search highlights/notes across library | JS Bridge |
-| `item annotations <key>` | View annotations for an item | JS Bridge |
+| `item search-fulltext <query>` | Search inside PDF text | RPC Bridge |
+| `item search-annotations <query>` | Search highlights/notes across library | RPC Bridge |
+| `item annotations <key>` | View annotations for an item | RPC Bridge |
 | `item metrics <ref> [--pmid]` | NIH iCite citation metrics | iCite API |
-| `item update <key> --field k=v` | Update metadata fields | JS Bridge |
-| `item tag <key> --add/--remove` | Add or remove tags | JS Bridge |
-| `item delete <key> --confirm` | Move item to Zotero Trash (restorable) | JS Bridge |
-| `item add-to-collection <ref> <col>` | Add item to collection | JS Bridge |
-| `item move-to-collection <ref> <col>` | Move item between collections | JS Bridge |
+| `item update <key> --field k=v` | Update metadata fields | RPC Bridge |
+| `item tag <key> --add/--remove` | Add or remove tags | RPC Bridge |
+| `item delete <key>` | Preview moving an item to Zotero Trash | RPC Bridge |
+| `item delete <key> --confirm --plan-id ID` | Execute the reviewed, restorable trash plan | RPC Bridge |
+| `item add-to-collection <ref> <col>` | Add item to collection | RPC Bridge |
+| `item move-to-collection <ref> <col>` | Move item between collections | RPC Bridge |
 
 ### Optional (requires extra services)
 
@@ -72,13 +74,14 @@ Complete command reference for `zotero-cli`. For installation and quick start, s
 | `collection tree` | Display collection hierarchy | SQLite |
 | `collection get <ref>` | Collection details | SQLite |
 | `collection items <ref>` | List items in collection (includes `DOI`, `hasPdf`, `date`) | SQLite |
-| `collection create <name>` | Create new collection | JS Bridge |
-| `collection stats <key>` | Statistics (item count, PDF coverage, year/journal distribution) | JS Bridge |
-| `collection find-pdfs <key> [--timeout-per-item N] [--limit N]` | Zotero Find Available PDF only (per item) | JS Bridge |
-| `collection fetch-pdfs <key> [--sources ...] [--limit N] [--jsonl-progress] [--resume]` | Zotero + OA cascade; optional resume state | JS Bridge + HTTP |
-| `collection remove-item <col_key> <item_key>` | Remove item from collection (keeps item) | JS Bridge |
-| `collection rename <key> --name/--parent` | Rename or move collection | JS Bridge |
-| `collection delete <key> --confirm` | Delete collection while retaining all items | JS Bridge |
+| `collection create <name>` | Create new collection | RPC Bridge |
+| `collection stats <key>` | Statistics (item count, PDF coverage, year/journal distribution) | RPC Bridge |
+| `collection find-pdfs <key> [--timeout-per-item N] [--limit N]` | Zotero Find Available PDF only (per item) | RPC Bridge |
+| `collection fetch-pdfs <key> [--sources ...] [--limit N] [--jsonl-progress] [--resume]` | Zotero + OA cascade; optional resume state | RPC Bridge + HTTP |
+| `collection remove-item <col_key> <item_key>` | Remove item from collection (keeps item) | RPC Bridge |
+| `collection rename <key> --name/--parent` | Rename or move collection | RPC Bridge |
+| `collection delete <key>` | Preview moving a collection to Trash; items are retained | RPC Bridge |
+| `collection delete <key> --confirm --plan-id ID` | Execute the reviewed, recoverable collection plan | RPC Bridge |
 | `collection use-selected` | Use currently selected collection in Zotero GUI | Connector |
 
 ## add -- Unified Ingest (preferred for agents)
@@ -95,8 +98,8 @@ Complete command reference for `zotero-cli`. For installation and quick start, s
 
 | Command | Description | Backend |
 |---------|-------------|---------|
-| `import doi <doi> [--tag T] [--collection K] [--if-exists file\|skip\|duplicate] [--translator/--no-translator]` | Import by DOI (dedupe/file → translator → Crossref) | JS Bridge + Connector |
-| `import pmid <pmid> [--tag T] [--collection K]` | Import by PMID with auto-metadata | JS Bridge |
+| `import doi <doi> [--tag T] [--collection K] [--if-exists file\|skip\|duplicate] [--translator/--no-translator]` | Import by DOI (dedupe/file → translator → Crossref) | RPC Bridge + Connector |
+| `import pmid <pmid> [--tag T] [--collection K]` | Import by PMID with auto-metadata | RPC Bridge |
 | `import file <path> [--collection K] [--connector-timeout N] [--split-bib/--no-split-bib]` | Import from RIS/BibTeX file (multi-entry BibTeX auto-splits) | Connector |
 | `import json <path> [--collection K]` | Import from JSON | Connector |
 
@@ -153,4 +156,4 @@ Four backend layers, auto-selected per command:
 | **SQLite** | `~/Zotero/zotero.sqlite` (read-only) | Search, list, get, export metadata | Instant |
 | **Connector API** | `localhost:23119/connector/*` | Import items + attachments | ~1s |
 | **Local API** | `localhost:23119/api/*` | Citation rendering, BibTeX export | ~1s |
-| **JS Bridge** | `localhost:23119/cli-bridge/eval` | Everything else (attach PDF, find PDF, update, tags, sync) | ~0.5s |
+| **RPC Bridge** | `localhost:23119/cli-bridge/rpc` | Allow-listed privileged operations (attach PDF, find PDF, update, tags, sync) | ~0.5s |

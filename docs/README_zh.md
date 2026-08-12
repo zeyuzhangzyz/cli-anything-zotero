@@ -40,7 +40,7 @@ AI 写稿时请在 DOCX 里插入占位符 `{{zotero:ITEMKEY}}` 或 `{{zotero:KE
 
 | 模式 | 命令 | 输出 | 是否要额外软件 |
 |------|------|------|----------------|
-| **静态**（简单终稿默认） | `docx render-citations` 或 `docx cite --mode static` | 普通文字引用 + 静态参考文献 | **不用。** 装好 pip 包 + JS Bridge + 打开 Zotero 即可 |
+| **静态**（简单终稿默认） | `docx render-citations` 或 `docx cite --mode static` | 普通文字引用 + 静态参考文献 | **不用。** 装好 pip 包 + RPC Bridge + 打开 Zotero 即可 |
 | **动态**（可刷新字段） | `docx insert-citations` 或 `docx cite --mode dynamic` | 真正的 Zotero 字段 + 可 Refresh 参考文献 | **要。** 见下表 |
 | **自动** | `docx cite --mode auto` | 环境齐则动态，否则静态 | 能动态时同动态要求 |
 
@@ -96,7 +96,7 @@ pip install cli-anything-zotero
 
 这会安装 `zotero-cli` 命令。旧的 `cli-anything-zotero` 命令会继续作为兼容别名保留。
 
-### 第二步：安装 JS Bridge 插件（一次性操作，两种模式都需要）
+### 第二步：安装 RPC Bridge 插件（一次性操作，两种模式都需要）
 
 ```bash
 zotero-cli app install-plugin
@@ -107,7 +107,7 @@ zotero-cli app install-plugin
 2. 在 Zotero 中：**工具 -> 插件 -> 齿轮图标 -> Install Plugin From File...**
 3. 选择 `.xpi` 文件，**重启 Zotero**
 
-> 装好后以后升级都是自动的。
+> 每次构建都会轮换 Bridge 令牌。为避免插件自我更新扩大权限，升级仍需在 Zotero 的插件界面中明确选择生成的 `.xpi`。
 
 已有旧版本的用户，如果要使用“占位符 -> 动态 DOCX 引用”能力，需要同时更新
 Python 包和 Zotero Bridge 插件：

@@ -839,14 +839,14 @@ def _import_bibtex_entries(
 
 
 def _application_import_payload(transport: dict[str, Any]) -> dict[str, Any] | None:
-    """Extract application-level import result from a JS bridge transport envelope."""
+    """Extract application-level import result from a RPC bridge transport envelope."""
     if not isinstance(transport, dict):
         return None
     if not transport.get("ok"):
         return {
             "ok": False,
             "code": "BRIDGE_ERROR",
-            "error": transport.get("error") or "JS bridge transport failed",
+            "error": transport.get("error") or "RPC bridge transport failed",
             "error_name": transport.get("error_name"),
             "error_stack": transport.get("error_stack"),
         }
@@ -855,7 +855,7 @@ def _application_import_payload(transport: dict[str, Any]) -> dict[str, Any] | N
         return {
             "ok": False,
             "code": "EMPTY_RESULT",
-            "error": "JS bridge returned empty success (data is null) — import did not complete",
+            "error": "RPC bridge returned empty success (data is null) — import did not complete",
         }
     if isinstance(data, dict):
         # Structured payload from import_from_doi/pmid

@@ -139,32 +139,20 @@ def add_note(
         content = text or ""
 
     note_html = _normalize_note_html(content, fmt)
-    safe_html = note_html.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "")
     library_id = parent_item.get("libraryID", 1)
     parent_key = parent_item["key"]
-
-    js = (
-        f"var parent = Zotero.Items.getByLibraryAndKey({library_id}, '{parent_key}'); "
-        f"if (!parent) {{ return 'ERROR: parent item not found'; }} "
-        f"var note = new Zotero.Item('note'); "
-        f"note.libraryID = {library_id}; "
-        f"note.parentItemID = parent.id; "
-        f"note.setNote('{safe_html}'); "
-        f"await note.saveTx(); "
-        f"return {{key: note.key, itemID: note.id, title: parent.getField('title').substring(0,60)}};"
-    )
     bridge = jsbridge.JSBridgeClient(
         port=runtime.environment.port,
         token=zotero_paths.load_bridge_token(runtime.environment.profile_dir),
     )
-    result = bridge.execute_js(js, wait_seconds=5)
+    result = bridge.add_note(parent_key, note_html, library_id=library_id)
 
     if not result.get("ok"):
-        raise RuntimeError(f"Failed to create note via JS bridge: {result.get('error', 'unknown error')}")
+        raise RuntimeError(f"Failed to create note via RPC bridge: {result.get('error', 'unknown error')}")
 
     data = result.get("data", {})
     if not isinstance(data, dict):
-        raise RuntimeError(f"Unexpected JS Bridge response (expected dict, got {type(data).__name__}): {data}")
+        raise RuntimeError(f"Unexpected RPC Bridge response (expected dict, got {type(data).__name__}): {data}")
     return {
         "action": "note_add",
         "key": data.get("key"),

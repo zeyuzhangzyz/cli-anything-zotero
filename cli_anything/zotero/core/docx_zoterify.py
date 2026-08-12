@@ -108,7 +108,7 @@ def zoterify_probe(bridge: Any, *, backend: str = DEFAULT_BACKEND) -> dict[str, 
             "libreoffice": {"active_document": None, "processor": None, "error": None},
         }
 
-    result = bridge.execute_js_http_required(_probe_js(), wait_seconds=10)
+    result = bridge.docx_probe()
     if not result.get("ok"):
         return {
             "ready": False,
@@ -245,7 +245,7 @@ def zoterify_document(
         open_result = _open_in_libreoffice(output_path) if open_document else {"attempted": False, "ok": None}
         if open_result.get("ok"):
             time.sleep(3)
-        zoterify_js = _zoterify_js(
+        bridge_result = bridge.docx_convert(
             placeholders=working["placeholders"],
             bibliography_placeholder=working["bibliography_placeholder"],
             style=docx_tools._normalize_style_id(style),
@@ -253,7 +253,6 @@ def zoterify_document(
             field_type=field_type,
             bibliography=bibliography,
         )
-        bridge_result = bridge.execute_js_http_required(zoterify_js, wait_seconds=60)
         warmup_result = {"attempted": False, "ok": None}
         if open_result.get("ok") and _needs_libreoffice_connection_warmup(bridge_result):
             warmup_result = _warm_up_libreoffice_zotero_connection(output_path)
@@ -261,7 +260,14 @@ def zoterify_document(
                 _write_debug_json(debug_path / "02-libreoffice-warmup.json", warmup_result)
             if warmup_result.get("ok"):
                 time.sleep(1)
-                bridge_result = bridge.execute_js_http_required(zoterify_js, wait_seconds=60)
+                bridge_result = bridge.docx_convert(
+                    placeholders=working["placeholders"],
+                    bibliography_placeholder=working["bibliography_placeholder"],
+                    style=docx_tools._normalize_style_id(style),
+                    locale=locale,
+                    field_type=field_type,
+                    bibliography=bibliography,
+                )
         if not bridge_result.get("ok"):
             raise RuntimeError(f"Zotero LibreOffice conversion failed: {bridge_result.get('error')}")
 
@@ -479,172 +485,13 @@ def _hyperlink_node(rel_id: str, text: str) -> ET.Element:
     return hyperlink
 
 
-def _probe_js() -> str:
-    return """
-const out = {
-  bridge: { active: true, js_result: true },
-  zotero_integration: { exists: !!Zotero.Integration, application_instantiable: false, error: null },
-  libreoffice: { active_document: false, processor: null, error: null }
-};
-try {
-  if (!Zotero.Integration) {
-    out.ready = false;
-    return out;
-  }
-  const app = Zotero.Integration.getApplication('LibreOffice', 'refresh');
-  out.zotero_integration.application_instantiable = !!app;
-  out.libreoffice.processor = app && app.processorName || 'LibreOffice';
-  try {
-    const doc = await app.getActiveDocument();
-    out.libreoffice.active_document = !!doc;
-  } catch (e) {
-    out.libreoffice.error = e && (e.message || e.toString()) || String(e);
-  }
-} catch (e) {
-  out.zotero_integration.error = e && (e.message || e.toString()) || String(e);
-}
-out.ready = !!(out.bridge.active && out.zotero_integration.exists && out.zotero_integration.application_instantiable && out.libreoffice.active_document);
-return out;
-"""
-
-
-def _zoterify_js(
-    *,
-    placeholders: list[dict[str, Any]],
-    bibliography_placeholder: dict[str, Any] | None,
-    style: str,
-    locale: str,
-    field_type: str,
-    bibliography: str,
-) -> str:
-    payload = {
-        "placeholders": placeholders,
-        "bibliography": {
-            "mode": bibliography,
-            "placeholder": bibliography_placeholder,
-        },
-        "style": style,
-        "locale": locale,
-        "fieldType": field_type,
-    }
-    payload_js = json.dumps(payload, ensure_ascii=False)
-    return f"""
-try {{
-const payload = {payload_js};
-const result = {{ ready: false, converted: false, field_count: 0, citation_field_count: 0, bibliography_field_count: 0, document_data_written: false, updated: false }};
-if (!Zotero.Integration) {{
-  throw new Error('Zotero.Integration is not available');
-}}
-const app = Zotero.Integration.getApplication('LibreOffice', 'refresh');
-const doc = await app.getActiveDocument();
-if (!doc) {{
-  throw new Error('LibreOffice has no active document. Open the output DOCX in LibreOffice and retry.');
-}}
-const placeholderIDs = payload.placeholders.map(p => p.placeholder_id);
-let allPlaceholderIDs = Array.from(placeholderIDs);
-if (payload.bibliography.mode === 'auto') {{
-  if (!payload.bibliography.placeholder) {{
-    throw new Error('Bibliography mode is auto, but no bibliography placeholder was prepared.');
-  }}
-  allPlaceholderIDs.push(payload.bibliography.placeholder.placeholder_id);
-}}
-const convertedFields = await doc.convertPlaceholdersToFields(allPlaceholderIDs, 0, payload.fieldType);
-if (convertedFields.length !== allPlaceholderIDs.length) {{
-  throw new Error(`Converted ${{convertedFields.length}} placeholders, expected ${{allPlaceholderIDs.length}}`);
-}}
-const fields = convertedFields.slice(0, payload.placeholders.length);
-const bibliographyFields = convertedFields.slice(payload.placeholders.length);
-result.citation_field_count = fields.length;
-result.bibliography_field_count = bibliographyFields.length;
-const session = new Zotero.Integration.Session(doc, app);
-session.agent = 'LibreOffice';
-session._doc = doc;
-session.rebuildCiteprocState = true;
-session.progressBar = new Zotero.Integration.Progress(4, false);
-const data = new Zotero.Integration.DocumentData();
-data.style.styleID = payload.style;
-data.style.locale = payload.locale;
-data.style.hasBibliography = payload.bibliography.mode === 'auto';
-data.style.bibliographyStyleHasBeenSet = false;
-data.prefs.fieldType = payload.fieldType;
-data.prefs.noteType = 0;
-data.prefs.automaticJournalAbbreviations = false;
-await session.setData(data, true);
-Zotero.Integration.currentSession = session;
-Zotero.Integration.currentDoc = doc;
-for (let i = 0; i < fields.length; i++) {{
-  const citationField = new Zotero.Integration.CitationField(fields[i], 'TEMP');
-  await citationField.setCode(JSON.stringify(payload.placeholders[i].citation));
-}}
-let sessionFields = Array.from(fields);
-if (bibliographyFields.length) {{
-  const bibliographyField = new Zotero.Integration.BibliographyField(bibliographyFields[0], 'TEMP');
-  await bibliographyField.clearCode();
-  sessionFields.push(bibliographyField);
-}}
-session._fields = sessionFields;
-await session.updateFromDocument(false);
-await session.updateDocument(false, true, false);
-await doc.setDocumentData(session.data.serialize());
-if (doc.complete) {{
-  await doc.complete();
-}}
-try {{
-  const finalFields = Array.from(await doc.getFields(payload.fieldType));
-  result.field_count = finalFields.length;
-  result.citation_field_count = 0;
-  result.bibliography_field_count = 0;
-  for (const field of finalFields) {{
-    const code = String(await field.getCode());
-    if (code.includes('CSL_BIBLIOGRAPHY') || code.startsWith('BIBL')) {{
-      result.bibliography_field_count++;
-    }} else if (code.includes('CSL_CITATION') || code.startsWith('ITEM') || code.startsWith('CITATION')) {{
-      result.citation_field_count++;
-    }}
-  }}
-}} catch (_) {{
-  result.field_count = fields.length + bibliographyFields.length;
-}}
-result.document_data_written = true;
-result.updated = true;
-result.converted = true;
-result.ready = true;
-try {{
-  if (session.progressBar) {{
-    session.progressBar.hide();
-  }}
-}} catch (_) {{}}
-Zotero.Integration.currentDoc = false;
-Zotero.Integration.currentWindow = false;
-Zotero.Integration.currentCommandPromise = Promise.resolve();
-result.integration_state_cleared = true;
-return result;
-}} catch (e) {{
-  try {{
-    if (Zotero.Integration) {{
-      Zotero.Integration.currentDoc = false;
-      Zotero.Integration.currentWindow = false;
-      Zotero.Integration.currentCommandPromise = Promise.resolve();
-    }}
-  }} catch (_) {{}}
-  return {{
-    ready: false,
-    converted: false,
-    error: e && (e.message || e.toString()) || String(e),
-    error_type: Object.prototype.toString.call(e),
-    stack: e && e.stack || null
-  }};
-}}
-"""
-
-
 def _normalize_probe_payload(data: dict[str, Any], *, bridge: Any, backend: str) -> dict[str, Any]:
     bridge_payload = data.get("bridge") if isinstance(data.get("bridge"), dict) else {}
     integration_payload = data.get("zotero_integration") if isinstance(data.get("zotero_integration"), dict) else {}
     libreoffice_payload = data.get("libreoffice") if isinstance(data.get("libreoffice"), dict) else {}
     bridge_payload.setdefault("active", True)
     bridge_payload.setdefault("port", getattr(bridge, "port", None))
-    bridge_payload.setdefault("js_result", True)
+    bridge_payload.setdefault("rpc_result", True)
     integration_payload.setdefault("exists", None)
     integration_payload.setdefault("application_instantiable", None)
     integration_payload.setdefault("error", None)

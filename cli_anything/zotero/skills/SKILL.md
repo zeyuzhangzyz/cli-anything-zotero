@@ -189,8 +189,9 @@ zotero-cli item update ITEM_KEY --field title="New Title" --field DOI="10.1234/x
 # Add/remove tags
 zotero-cli item tag ITEM_KEY --add "important" --remove "unread"
 
-# Move item to Zotero Trash (restorable; requires --confirm)
-zotero-cli item delete ITEM_KEY --confirm
+# Preview moving an item to Zotero Trash, then execute the reviewed plan
+zotero-cli --json item delete ITEM_KEY
+zotero-cli --json item delete ITEM_KEY --confirm --plan-id PLAN_ID
 ```
 
 ### Collection Management
@@ -241,11 +242,11 @@ zotero-cli repl
 
 ## Important Constraints
 
-- **All platforms**: Works on macOS, Windows, and Linux with the JS Bridge plugin installed.
+- **All platforms**: Works on macOS, Windows, and Linux with the RPC Bridge plugin installed.
 - **Zotero desktop must be running**: This is a hard prerequisite (not optional). Use `zotero-cli --json app doctor` / `app launch` if it is closed. Do **not** invent cloud-only or read-only degraded workflows.
-- **JS Bridge plugin required**: Install via `zotero-cli app install-plugin`. Once installed, all JS bridge commands work silently.
-- **Safe build boundary**: The public arbitrary-JavaScript command and direct-SQLite mutation paths are disabled. Item deletion moves items to Zotero Trash, and collection deletion retains its items.
-- **Confirmation boundary**: Show dry-run or candidate results before duplicate merges or deletions, and obtain explicit user confirmation before applying them.
+- **RPC Bridge plugin required**: Install via `zotero-cli app install-plugin`. Once installed, all RPC bridge commands work silently.
+- **Safe build boundary**: The Bridge accepts only documented JSON RPC operations; arbitrary JavaScript and direct-SQLite mutation paths are disabled.
+- **Confirmation boundary**: Trash, collection deletion, and merge first return an expiring `plan_id`. Show that exact preview, obtain explicit user confirmation, then execute with `--confirm --plan-id`.
 - **Semantic search**: Requires `ZOTERO_EMBED_API`, `ZOTERO_EMBED_MODEL`, and `ZOTERO_EMBED_KEY` environment variables, plus a pre-built vector index at `ZOTERO_VECTOR_DB`.
 - **Item references**: Most commands accept a Zotero item key (8-char alphanumeric like `9LPV3KTS`), title fragment, or numeric ID.
 - **Collection references**: Accept collection key or numeric ID.
